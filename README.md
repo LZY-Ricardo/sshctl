@@ -72,6 +72,8 @@ Every `ssh_exec`, `ssh_session_exec`, `ssh_cluster` (one line per host), `ssh_up
 
 Set `SSHCTL_COLLECT_SEC=<seconds>` and the MCP server probes every alias in `~/.ssh/config` every N seconds (one immediate tick at start, 250ms stagger, successful probes saved as snapshots like `ssh_probe`). The timer is unref'd, so the MCP server still exits when stdin closes. Or run it in the foreground / from Task Scheduler: `sshctl collect [intervalSec]` (prints one stderr line per tick; Ctrl+C stops it). Absent or `0` → off.
 
+`sshctl collect --once` does one pass and exits: prints the summary array `[{ alias, ok, error? }]` to stdout (stderr gets the per-alias log lines) and exits 0 when every alias ok, 1 otherwise. This is what a Task Scheduler entry should run — the looping `collect` never exits, so a scheduled trigger would stack processes. On this machine: task `sshctl-collect`, every 5 minutes, `"<node.exe>" "D:\Projects\sshctl\bin\sshctl.mjs" collect --once`.
+
 ### `ssh_probe` output
 
 ```json
@@ -122,6 +124,7 @@ node bin/sshctl.mjs audit [alias] [limit]
 node bin/sshctl.mjs session-open zgocloud   # foreground REPL: each stdin line is a command, Ctrl+C ends
 node bin/sshctl.mjs session-open zgocloud pty   # same, with a remote terminal (mode: 'pty')
 node bin/sshctl.mjs collect [intervalSec]
+node bin/sshctl.mjs collect --once   # one pass, prints a summary array, exits (for Task Scheduler)
 node bin/sshctl.mjs mcp
 ```
 

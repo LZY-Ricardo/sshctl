@@ -7,7 +7,7 @@ import { startMcpServer } from '../src/mcp.mjs';
 import { callTool } from '../src/tools.mjs';
 
 const [cmd, ...rest] = process.argv.slice(2);
-const usage = 'usage: sshctl list | exec <alias> <command> | upload <alias> <localPath> <remotePath> | download <alias> <remotePath> <localPath> | read <alias> <path> [offset] [limit] | write <alias> <path> <contentFile|-> | cron-list <alias> | cron-add <alias> <schedule> <command> | cron-remove <alias> <line> | probe <alias> | cluster <alias,alias,...> <command> | tunnel <alias> <remoteHost> <remotePort> [localPort] | tunnel-close <id> | snapshot <alias> [limit] | snapshot-all | audit [alias] [limit] | session-open <alias> [pty] | collect [intervalSec] | mcp';
+const usage = 'usage: sshctl list | exec <alias> <command> | upload <alias> <localPath> <remotePath> | download <alias> <remotePath> <localPath> | read <alias> <path> [offset] [limit] | write <alias> <path> <contentFile|-> | cron-list <alias> | cron-add <alias> <schedule> <command> | cron-remove <alias> <line> | probe <alias> | cluster <alias,alias,...> <command> | tunnel <alias> <remoteHost> <remotePort> [localPort] | tunnel-close <id> | snapshot <alias> [limit] | snapshot-all | audit [alias] [limit] | session-open <alias> [pty] | collect [intervalSec] | collect --once | mcp';
 
 function parseRead(rest) {
   if (rest.length < 2 || rest.length > 4) throw new Error('read needs <alias> <path> [offset] [limit]');
@@ -107,6 +107,12 @@ async function runSessionRepl(id) {
 }
 
 if (cmd === 'collect') {
+  if (rest.length === 1 && rest[0] === '--once') {
+    const { runCollectOnce } = await import('../src/collector.mjs');
+    const summary = await runCollectOnce();
+    process.stdout.write(JSON.stringify(summary) + '\n');
+    process.exit(summary.every((item) => item.ok) ? 0 : 1);
+  }
   const intervalSec = rest.length === 0 ? parseCollectInterval(process.env.SSHCTL_COLLECT_SEC) || 60 : Number(rest[0]);
   if (rest.length > 1 || !Number.isFinite(intervalSec) || intervalSec <= 0) {
     process.stderr.write(`sshctl: collect needs an optional positive intervalSec\n${usage}\n`);

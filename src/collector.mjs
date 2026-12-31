@@ -59,6 +59,11 @@ export function startCollector({ intervalSec, aliases } = {}) {
   return true;
 }
 
+/** One pass over every alias in ~/.ssh/config (or `aliases`); saves successes like the periodic collector. */
+export function runCollectOnce(aliases) {
+  return runTick(aliases);
+}
+
 export function stopCollector() {
   if (timer) clearInterval(timer);
   timer = null;

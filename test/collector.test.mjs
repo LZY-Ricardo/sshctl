@@ -35,4 +35,10 @@ const thrown = [];
 await collectTick(['charlie'], async () => { throw new Error('boom'); }, () => {}, (item) => thrown.push(item));
 assert.deepEqual(thrown, [{ alias: 'charlie', ok: false, error: 'boom' }]);
 
+// runCollectOnce: one pass with the real probe/save (empty PATH -> every probe fails, nothing saved, no throw)
+const { runCollectOnce } = await import('../src/collector.mjs');
+const once = await runCollectOnce(['alpha', 'bravo']);
+assert.deepEqual(once.map((item) => item.alias), ['alpha', 'bravo']);
+assert.ok(once.every((item) => item.ok === false), 'empty PATH makes every probe fail');
+
 console.log('ok');
