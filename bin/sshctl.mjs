@@ -7,7 +7,7 @@ import { startMcpServer } from '../src/mcp.mjs';
 import { callTool } from '../src/tools.mjs';
 
 const [cmd, ...rest] = process.argv.slice(2);
-const usage = 'usage: sshctl list | exec <alias> <command> | upload <alias> <localPath> <remotePath> | download <alias> <remotePath> <localPath> | read <alias> <path> [offset] [limit] | write <alias> <path> <contentFile|-> | cron-list <alias> | cron-add <alias> <schedule> <command> | cron-remove <alias> <line> | probe <alias> | cluster <alias,alias,...> <command> | tunnel <alias> <remoteHost> <remotePort> [localPort] | snapshot <alias> [limit] | snapshot-all | audit [alias] [limit] | session-open <alias> | collect [intervalSec] | mcp';
+const usage = 'usage: sshctl list | exec <alias> <command> | upload <alias> <localPath> <remotePath> | download <alias> <remotePath> <localPath> | read <alias> <path> [offset] [limit] | write <alias> <path> <contentFile|-> | cron-list <alias> | cron-add <alias> <schedule> <command> | cron-remove <alias> <line> | probe <alias> | cluster <alias,alias,...> <command> | tunnel <alias> <remoteHost> <remotePort> [localPort] | tunnel-close <id> | snapshot <alias> [limit] | snapshot-all | audit [alias] [limit] | session-open <alias> [pty] | collect [intervalSec] | mcp';
 
 function parseRead(rest) {
   if (rest.length < 2 || rest.length > 4) throw new Error('read needs <alias> <path> [offset] [limit]');
@@ -75,9 +75,14 @@ function parseCli(cmd, rest) {
     if (localPort !== undefined) args.localPort = Number(localPort);
     return ['ssh_tunnel', args];
   }
+  if (cmd === 'tunnel-close') {
+    if (rest.length !== 1) throw new Error('tunnel-close needs <id>');
+    return ['ssh_tunnel_close', { id: rest[0] }];
+  }
   if (cmd === 'session-open') {
-    if (rest.length !== 1) throw new Error('session-open needs <alias>');
-    return ['ssh_session_open', { alias: rest[0] }];
+    if (rest.length < 1 || rest.length > 2) throw new Error('session-open needs <alias> [pty]');
+    if (rest[1] !== undefined && rest[1] !== 'pty') throw new Error('session-open second argument must be "pty"');
+    return ['ssh_session_open', { alias: rest[0], ...(rest[1] === 'pty' ? { mode: 'pty' } : {}) }];
   }
   if (cmd === 'exec') {
     if (rest.length < 2) throw new Error('exec needs <alias> <command>');
@@ -136,6 +141,7 @@ if (cmd === 'collect') {
     if (tool === 'ssh_probe' && result.error) process.exit(typeof result.exitCode === 'number' && result.exitCode !== 0 ? result.exitCode : 1);
     if (tool === 'ssh_cron_list') process.exit(result.error ? 1 : 0);
     if (tool === 'ssh_cron_add' || tool === 'ssh_cron_remove') process.exit(result.ok ? 0 : 1);
+    if (tool === 'ssh_tunnel_close') process.exit(result.closed ? 0 : 1);
     if (tool === 'ssh_read' || tool === 'ssh_write') process.exit(0);
     // Detached tunnels outlive this process; ssh_tunnel_close is the way to stop one.
     if (!['ssh_list', 'ssh_probe', 'ssh_snapshot', 'ssh_snapshot_all', 'ssh_audit', 'ssh_tunnel_list', 'ssh_tunnel_close'].includes(tool) && !result.ok) process.exit(typeof result.exitCode === 'number' && result.exitCode !== 0 ? result.exitCode : 1);

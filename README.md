@@ -27,9 +27,9 @@ Small zero-dependency Node.js stdio MCP server + CLI to let AI agents (Codex, De
 | `ssh_snapshot` | `{ alias, limit? }` | `{ alias, count, snapshots: [...] }` last N probes oldest→newest (default 20, max 200); missing file → `count: 0` |
 | `ssh_snapshot_all` | `{}` | `{ snapshots: { alias: latestEntry } }` |
 | `ssh_audit` | `{ alias?, limit? }` | `{ entries: [...], count }` last audit lines oldest→newest (default 50, max 500); `alias` must resolve |
-| `ssh_session_open` | `{ alias, timeoutSec? }` | `{ id, alias, state: 'open' }` or `{ error }` — starts one long-lived `ssh -T <alias> sh -i` and waits up to `timeoutSec` (default 15) for the shell to answer |
+| `ssh_session_open` | `{ alias, timeoutSec?, mode? }` | `{ id, alias, state: 'open' }` or `{ error }` — starts one long-lived `ssh -T <alias> sh -i` (or `ssh -tt <alias>` with `mode: 'pty'`) and waits up to `timeoutSec` (default 15) for the shell to answer |
 | `ssh_session_exec` | `{ id, command, timeoutSec? }` | `{ id, output, exitCode, durationMs, timedOut }` — `output` has stdout and stderr merged; on error shapes see Sessions (`exitCode: 3+` = shell could not parse/frame the command) |
-| `ssh_session_list` | `{}` | `{ sessions: [{ id, alias, state: 'open', startedAt }] }` — sessions of this process only, including ones auto-opened by `ssh_exec` |
+| `ssh_session_list` | `{}` | `{ sessions: [{ id, alias, mode, state: 'open', startedAt }] }` — sessions of this process only, including ones auto-opened by `ssh_exec` (`mode` is `sh` or `pty`) |
 | `ssh_session_close` | `{ id }` | `{ closed: boolean }` — kills the ssh child and drops the session |
 
 `ssh_exec` runs `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=600 -o ControlPath=<tmpdir>/sshctl-cm-%C <alias> <command>`; the scp tools pass the same `-o` options. `%C` is OpenSSH's hash of host+port+user, so repeated calls to one alias should reuse the first connection. Set `SSHCTL_NO_MUX=1` to drop the ControlMaster options. `ssh_tunnel` runs `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -N -L 127.0.0.1:<localPort>:<remoteHost>:<remotePort> <alias>` (no mux options) and waits up to 5s for the local port to accept TCP before returning. All via `spawn(..., { shell: false })`.
@@ -42,7 +42,7 @@ After every successful `ssh_probe` (not on error), one JSON line `{ ts, alias, .
 
 ### Tunnels
 
-Tunnels are **detached** `ssh -N` processes (`detached: true`, `windowsHide: true`, stdio ignored after the 5s port wait), recorded in `%USERPROFILE%\.sshctl\tunnels.json` (`SSHCTL_DATA_DIR` override; atomic tmp+rename) as `[{ id, alias, localPort, remoteHost, remotePort, pid, startedAt }]`. They survive the MCP server and the CLI process: stop one with `ssh_tunnel_close { id }` (MCP) — there is no CLI close command. `ssh_tunnel_list` checks each pid with `process.kill(pid, 0)` and, on Windows, also requires `tasklist` to report its image as `ssh.exe` (a reused pid belongs to some other program, so it is not treated as the tunnel): alive → `state: 'running'`, dead → `state: 'exited'` reported once and removed from the file. If `tasklist` itself fails (timeout, missing), a live pid is assumed to be the tunnel (a stderr warning is printed) rather than pruning or killing it. `sshctl tunnel` prints the JSON line and exits; the ssh process keeps running. `remoteHost` accepts only `[A-Za-z0-9.:-]+`; it is resolved by the remote sshd.
+Tunnels are **detached** `ssh -N` processes (`detached: true`, `windowsHide: true`, stdio ignored after the 5s port wait), recorded in `%USERPROFILE%\.sshctl\tunnels.json` (`SSHCTL_DATA_DIR` override; atomic tmp+rename) as `[{ id, alias, localPort, remoteHost, remotePort, pid, startedAt }]`. They survive the MCP server and the CLI process: stop one with `ssh_tunnel_close { id }` (MCP) or `sshctl tunnel-close <id>` (CLI, exit 0 when closed, 1 when the id was unknown). `ssh_tunnel_list` checks each pid with `process.kill(pid, 0)` and, on Windows, also requires `tasklist` to report its image as `ssh.exe` (a reused pid belongs to some other program, so it is not treated as the tunnel): alive → `state: 'running'`, dead → `state: 'exited'` reported once and removed from the file. If `tasklist` itself fails (timeout, missing), a live pid is assumed to be the tunnel (a stderr warning is printed) rather than pruning or killing it. `sshctl tunnel` prints the JSON line and exits; the ssh process keeps running. `remoteHost` accepts only `[A-Za-z0-9.:-]+`; it is resolved by the remote sshd.
 
 ### Sessions
 
@@ -50,7 +50,8 @@ Tunnels are **detached** `ssh -N` processes (`detached: true`, `windowsHide: tru
 
 - State persists: `cd`, `export` and any other top-level shell change carry over to the next `ssh_session_exec` on the same session. Each exec costs one round trip (~150 ms measured on `zgocloud`), not a new SSH handshake (~2 s).
 - One session is one ssh connection: it lives as long as the MCP server process (the child dies with it). Use `ssh_session_list` / `ssh_session_close`; `sshctl session-open <alias>` keeps the CLI process in the foreground and reads commands from stdin (one JSON reply per line, Ctrl+C or EOF ends it).
-- No PTY: interactive / fullscreen programs (vim, top, less, sudo password prompts, `ssh` inside the session) do not work. Commands read from stdin are not supported (stdin is the command stream).
+- No PTY by default: interactive / fullscreen programs (vim, top, less, sudo password prompts, `ssh` inside the session) do not work in a `sh` session. Commands read from stdin are not supported (stdin is the command stream). Use `mode: 'pty'` (below) when a terminal is needed.
+- **PTY sessions** (`ssh_session_open { alias, mode: 'pty' }`, CLI `sshctl session-open <alias> pty`): the child is `ssh -tt -o BatchMode=yes -o ConnectTimeout=10 <alias>`, so the remote side is a real terminal (`tty` → `/dev/tty`, `/dev/pts/N`, `$TERM` from the local client). Each exec sends one line: `stty -echo` and a base64 sh script written to `/tmp/.sshctl_rc_<nonce>.run`; the script decodes the command into a temp file, runs it with `</dev/tty >/dev/tty 2>&1` (so `isatty`/`tty`/full-screen programs see the terminal), writes the exit code to a temp file, and prints the marker line `__SSHCTL_PTY_<nonce>__ <code>`. `output` is the bytes between the echoed frame line and the marker (CRLF as the terminal prints it); the marker line is the exit code. The echoed frame line and the trailing prompt stay out of `output`. The command reads the terminal as its stdin. No `ssh_exec` auto-reuse of a PTY session (a later `ssh_session_exec` still works): `sessionFor` skips `mode: 'pty'`. Commands always run in a child shell, so `cd`/`export` do NOT persist in a PTY session. Opening relies on `/dev/tty` existing on the remote.
 - `sh` is dash (Debian/Ubuntu `/bin/sh`). Plain commands (`echo`, `cd`, `export`, pipes, `&&`) run at the session shell's top level so `cd`/`export` persist. A command containing quotes, `#`, backslash, parens or a newline is base64-wrapped and runs as a script through `sh`, so `cd`/`export` inside such a command do NOT persist and `exit` only ends the wrapper (run plain `cd /tmp`, `export FOO=bar` to change the session). A command with unbalanced quotes gives `exitCode: 2` and does not break the session.
 - The session shell is started with `-i` (interactive `sh`): without it, a `sh` reading commands from a pipe runs each line in a subshell and `cd`/`export` are lost. dash prints `can't access tty; job control turned off` and `# ` prompts on stderr; both stay out of `output`. The next frame is only written after the sentinel arrives (`sh -i` would otherwise hand the next line to the running command as its stdin). Commands whose output waits on stdin should end with `</dev/null`.
 - `ssh_exec`-style audit: every `ssh_session_exec` appends one audit line with `tool: 'ssh_session_exec'`, `alias`, `command`, `ok`, `exitCode`, `durationMs` (an unknown session id is audited with `alias: null`).
@@ -113,15 +114,17 @@ node bin/sshctl.mjs cron-remove zgocloud "0 3 * * * logrotate /etc/logrotate.con
 node bin/sshctl.mjs probe zgocloud
 node bin/sshctl.mjs cluster zgocloud,shvps,hwcloud "hostname"
 node bin/sshctl.mjs tunnel zgocloud 127.0.0.1 22
+node bin/sshctl.mjs tunnel-close zgocloud:41234
 node bin/sshctl.mjs snapshot zgocloud 2
 node bin/sshctl.mjs snapshot-all
 node bin/sshctl.mjs audit [alias] [limit]
 node bin/sshctl.mjs session-open zgocloud   # foreground REPL: each stdin line is a command, Ctrl+C ends
+node bin/sshctl.mjs session-open zgocloud pty   # same, with a remote terminal (mode: 'pty')
 node bin/sshctl.mjs collect [intervalSec]
 node bin/sshctl.mjs mcp
 ```
 
-Prints JSON to stdout. Exit code is ssh's exit code for `exec`/scp failure (and for `probe` when ssh failed), 1 for a failed `cluster` host, 2 for validation errors. `tunnel` prints the JSON line and exits; the ssh process stays detached until `ssh_tunnel_close`. `collect` runs in the foreground (stderr log per tick) until Ctrl+C.
+Prints JSON to stdout. Exit code is ssh's exit code for `exec`/scp failure (and for `probe` when ssh failed), 1 for a failed `cluster` host, 1 for `tunnel-close` when the id was not found, 2 for validation errors. `tunnel` prints the JSON line and exits; the ssh process stays detached until `ssh_tunnel_close`. `collect` runs in the foreground (stderr log per tick) until Ctrl+C.
 
 ## Tests
 

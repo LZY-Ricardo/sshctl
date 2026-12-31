@@ -126,6 +126,24 @@ await assert.rejects(callTool('ssh_session_close', { id: null }), /id must be/);
 assert.deepEqual(await callTool('ssh_session_exec', { id: 's-00000000', command: 'uptime' }), { id: 's-00000000', error: 'session closed' });
 assert.deepEqual(await callTool('ssh_session_close', { id: 's-00000000' }), { closed: false });
 assert.deepEqual(await callTool('ssh_session_list', {}), { sessions: [] });
+await assert.rejects(callTool('ssh_session_open', { alias: 'alpha', mode: 'tty' }), /mode must be 'sh' or 'pty'/);
+
+// PTY frames: one line, base64 so the interactive reader cannot misread quotes; the decoded script runs the
+// command on the terminal and prints the marker line. parsePtyOutput: the echoed frame line is not output.
+const { parsePtyOutput, ptyFrame } = await import('../src/session.mjs');
+const pty = ptyFrame('echo hi', 'p1');
+assert.equal(/\n/.test(pty.trimEnd()), false, 'a PTY frame is one line');
+const ptyB64 = /^stty -echo; printf %s (\S+) > \/tmp\/\.sshctl_rc_p1\.in;/.exec(pty);
+assert.ok(ptyB64, 'PTY frame base64 payload shape');
+const ptyScript = Buffer.from(ptyB64[1], 'base64').toString('utf8');
+assert.ok(ptyScript.includes('</dev/tty >/dev/tty 2>&1'), 'command runs on the terminal');
+assert.ok(ptyScript.includes('__SSHCTL_PTY_p1__ %s'), 'marker line printed');
+assert.ok(ptyScript.includes('echo $? > /tmp/.sshctl_rc_p1'), 'exit code captured');
+assert.deepEqual(parsePtyOutput('junkframe\r\nhello\r\n\r\n__SSHCTL_PTY_p1__ 0\r\nprompt# ', 'p1'), { output: 'hello\r\n\r', exitCode: 0 });
+assert.equal(parsePtyOutput('junkframe\r\nhello\r\n', 'p1'), null);
+assert.equal(parsePtyOutput('junkframe\r\n__SSHCTL_PTY_p1__ ', 'p1'), null);
+assert.deepEqual(parsePtyOutput('junkframe\r\nx\r\n__SSHCTL_PTY_p1__ 127\r\n', 'p1'), { output: 'x\r', exitCode: 127 });
+assert.equal(parsePtyOutput('junkframe\r\nx\r\n__SSHCTL_PTY_p2__ 0\r\n', 'p1'), null);
 
 // execOnHost auto-open: with ssh unavailable (empty PATH), openSession fails, so it falls back to runSsh;
 // the result still has the ssh_exec shape (no via) and adds exitCodeName.

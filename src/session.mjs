@@ -97,7 +97,9 @@ export function feedStdout(session, chunk) {
     const head = session.keptHead ?? '';
     const capped = head.length === MAX_OUTPUT_CHARS && dropped > 0;
     const over = capped || parsed.output.length > MAX_OUTPUT_CHARS;
-    const output = capped ? head : parsed.output.slice(0, MAX_OUTPUT_CHARS);
+    // PTY: `keptHead` starts with the echoed frame line; `ptyEcho` is where the output begins in the stream.
+    const echo = session.mode === 'pty' ? session.ptyEcho ?? 0 : 0;
+    const output = (capped ? head.slice(echo) : parsed.output).slice(0, MAX_OUTPUT_CHARS);
     session.dropped = 0;
     session.kept = 0;
     session.keptHead = '';
@@ -107,6 +109,10 @@ export function feedStdout(session, chunk) {
   // Head bytes (first MAX_OUTPUT_CHARS of the stream) are kept verbatim in `keptHead`; the rolling buffer only
   // holds a tail long enough to still contain the sentinel line (which may be split across chunks).
   if (session.kept === undefined) { session.kept = 0; session.keptHead = ''; }
+  if (session.mode === 'pty' && session.ptyEcho === undefined) {
+    const at = session.buffer.indexOf('\n');
+    if (at !== -1) session.ptyEcho = at + 1;
+  }
   if (session.kept < MAX_OUTPUT_CHARS) {
     const take = Math.min(chunk.length, MAX_OUTPUT_CHARS - session.kept);
     session.keptHead += chunk.slice(0, take);
@@ -128,19 +134,66 @@ function attachPipes(session, child) {
   child.stdout.on('data', (chunk) => feedStdout(session, chunk));
 }
 
-function spawnShell(alias) {
+/**
+ * PTY: the remote terminal echoes the frame line before any output, and `feedStdout` keeps the head from raw
+ * chunks. `ptyEcho` is that line's length + 1 in the stream (its `\n` included), once its first `\n` arrived:
+ * the capped result and the timeout partial drop it. Absent frames (sh) never read it.
+ */
+
+function spawnShell(alias, mode) {
   // Interactive sh (`-i`): a top-level `cd`/`export` stays in its own process and stdin is read line by line.
   // dash prints `# ` prompts and the "can't access tty" warning on stderr, so stderr stays out of `output`.
-  const child = spawn('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', alias, 'sh', '-i'], {
-    shell: false,
-    windowsHide: true,
-  });
+  // PTY mode: `ssh -tt` allocates a remote terminal for the login shell; frames come from ptyFrame.
+  const argv = mode === 'pty'
+    ? ['-tt', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', alias]
+    : ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', alias, 'sh', '-i'];
+  const child = spawn('ssh', argv, { shell: false, windowsHide: true });
   child.stdin.on('error', () => {}); // a child that exits before reading stdin must not crash us
   child.on('error', (err) => {
     child.spawnError = err;
     child.on('close', () => drain(child.stdio));
   });
   return child;
+}
+
+const PTY_MARKER_PREFIX = '__SSHCTL_PTY_';
+
+/**
+ * Pure: the input line for a PTY session. The remote shell is a real terminal (ssh -tt): it echoes input,
+ * turns '\n' into '\r\n', and a program that wants stdin (vim, top, sudo's prompt) reads the same stream. So the
+ * frame is a small sh script sent through `stty -echo` + base64: run the command in a child shell, store its
+ * exit code in a temp file, and print the marker line `__SSHCTL_PTY_<nonce>__ <code>` once it is done.
+ * The echoed frame head and everything from the marker on are cut by splitPtyOutput.
+ */
+export function ptyFrame(command, nonce) {
+  const rcFile = `/tmp/.sshctl_rc_${nonce}`;
+  // `{ ... } </dev/tty >/dev/tty 2>&1` hooks the command's stdio to the remote terminal: a pipeline into `sh`
+  // would otherwise leave stdout/stderr as pipes, and `tty`/isatty()/full-screen apps would say "not a tty".
+  const inner = `{ ${command}\n} </dev/tty >/dev/tty 2>&1`;
+  // The frame is written to a temp file first and the file is run with `sh < file`: a pipeline (`| sh`) on an
+  // interactive terminal makes the shell stop (SIGTTIN) because the pipeline's stdin is the terminal.
+  const script = [
+    `printf %s ${Buffer.from(inner, 'utf8').toString('base64')} | base64 -d > ${rcFile}.sh`,
+    `sh ${rcFile}.sh </dev/tty >/dev/tty 2>&1; echo $? > ${rcFile}`,
+    `rm -f ${rcFile}.sh`,
+    `printf '\\n${PTY_MARKER_PREFIX}${nonce}__ %s\\n' "$(cat ${rcFile})"`,
+    `rm -f ${rcFile}`,
+  ].join('\n');
+  // A PTY session has no sentinel framing (the terminal echo would mix into the stream), so a long command's
+  // output is not cut: the caller gets it raw from the exec timeout/cap path (feedStdout).
+  return `stty -echo; printf %s ${Buffer.from(script + '\n', 'utf8').toString('base64')} > ${rcFile}.in; base64 -d ${rcFile}.in | tr -d '\\r' > ${rcFile}.run; rm -f ${rcFile}.in; sh ${rcFile}.run </dev/tty >/dev/tty 2>&1\n`;
+}
+
+/** Pure: parses a PTY session's stdout buffer (echoed frame line included); null until the marker line is complete. */
+export function parsePtyOutput(buffer, nonce) {
+  const text = String(buffer);
+  const token = `\n${PTY_MARKER_PREFIX}${nonce}__ `;
+  const at = text.indexOf(token);
+  if (at === -1) return null;
+  const match = /^(\d+)\r?\n/.exec(text.slice(at + token.length));
+  if (!match) return null;
+  const firstBreak = text.indexOf('\n');
+  return { output: firstBreak === -1 ? '' : text.slice(firstBreak + 1, at), exitCode: Number(match[1]) };
 }
 
 /** One exec on an open session: writes the frame, waits for its sentinel line, kills the session on timeout. */
@@ -161,14 +214,16 @@ function runExec(session, command, timeoutSec) {
       const dropped = session.dropped ?? 0;
       const head = session.keptHead ?? '';
       const partial = head.length === MAX_OUTPUT_CHARS ? head : String(session.buffer);
-      const output = partial.length > MAX_OUTPUT_CHARS ? partial.slice(0, MAX_OUTPUT_CHARS) : partial;
+      const echo = session.mode === 'pty' ? session.ptyEcho ?? 0 : 0;
+      const clipped = partial.slice(echo);
+      const output = clipped.length > MAX_OUTPUT_CHARS ? clipped.slice(0, MAX_OUTPUT_CHARS) : clipped;
       session.dropped = 0;
       session.kept = 0;
       session.keptHead = '';
       finish({ id: session.id, error: 'timeout', output, timedOut: true, truncated: dropped > 0 || partial.length > MAX_OUTPUT_CHARS, durationMs: Date.now() - startedAt });
     }, timeoutSec * 1000);
     const current = {
-      absorb: (text) => parseSessionOutput(text, nonce),
+      absorb: (text) => session.mode === 'pty' ? parsePtyOutput(text, nonce) : parseSessionOutput(text, nonce),
       done: ({ output, exitCode, truncated }) => finish({
         id: session.id, output, exitCode, durationMs: Date.now() - startedAt, timedOut: false,
         ...(truncated ? { truncated: true } : { truncated: false }),
@@ -179,6 +234,7 @@ function runExec(session, command, timeoutSec) {
       session.dropped = 0;
       session.kept = 0;
       session.keptHead = '';
+      session.ptyEcho = undefined;
       finish({
         id: session.id,
         error: 'session closed',
@@ -192,19 +248,22 @@ function runExec(session, command, timeoutSec) {
       session.onExit({ exitCode: session.exitCode });
       return;
     }
-    session.child.stdin.write(`${frameCommand(command, nonce)}\n`);
+    session.ptyEcho = undefined;
+    session.child.stdin.write(session.mode === 'pty' ? ptyFrame(command, nonce) : `${frameCommand(command, nonce)}\n`);
   });
 }
 
-/** Starts `ssh -T <alias> sh -i`, waits for the first sentinel, keeps the session in the Map. */
-export async function openSession({ alias, timeoutSec } = {}) {
+/** Starts `ssh -T <alias> sh -i` (or `ssh -tt <alias>` when `mode === 'pty'`), waits for the first marker, keeps the session in the Map. */
+export async function openSession({ alias, timeoutSec, mode } = {}) {
+  if (mode !== undefined && mode !== 'pty' && mode !== 'sh') throw new Error("mode must be 'sh' or 'pty'");
   resolveAlias(alias);
   const waitSec = checkTimeout(timeoutSec, DEFAULT_OPEN_TIMEOUT_SEC);
-  const child = spawnShell(alias);
+  const shellMode = mode === 'pty' ? 'pty' : 'sh';
+  const child = spawnShell(alias, shellMode);
   const id = `s-${crypto.randomBytes(4).toString('hex')}`;
   const session = {
-    id, alias, child, state: 'open', startedAt: new Date().toISOString(), buffer: '', stderrTail: '', kept: 0, keptHead: '', dropped: 0,
-    exitCode: null, queue: Promise.resolve(), exec: null, onExit: null, childExited: false,
+    id, alias, mode: shellMode, child, state: 'open', startedAt: new Date().toISOString(), buffer: '', stderrTail: '', kept: 0, keptHead: '', dropped: 0,
+    exitCode: null, queue: Promise.resolve(), exec: null, onExit: null, childExited: false, ptyEcho: undefined,
   };
   sessions.set(id, session);
   attachPipes(session, child);
@@ -234,9 +293,10 @@ export function shouldUseSession({ stdin, saveOutputTo }) {
   return stdin === undefined && saveOutputTo === undefined;
 }
 
-/** Id of an open session for `alias`, or undefined. */
+/** Id of an open session for `alias`, or undefined. PTY sessions are skipped: ssh_exec's framing needs the sh session. */
 export function sessionFor(alias) {
-  return findOpenForAlias([...sessions.values()], alias);
+  const found = [...sessions.values()].find((s) => s.alias === alias && s.state === 'open' && s.mode !== 'pty');
+  return found?.id;
 }
 
 /** Makes a new session the alias's current one: older sessions for the alias are dropped from the Map. */
@@ -272,9 +332,9 @@ export function execInSession({ id, command, timeoutSec } = {}) {
   return result;
 }
 
-/** `{ sessions: [{ id, alias, state, startedAt }] }` in open order. */
+/** `{ sessions: [{ id, alias, mode, state, startedAt }] }` in open order. */
 export function listSessions() {
-  return { sessions: [...sessions.values()].map(({ id, alias, state, startedAt }) => ({ id, alias, state, startedAt })) };
+  return { sessions: [...sessions.values()].map(({ id, alias, mode, state, startedAt }) => ({ id, alias, mode, state, startedAt })) };
 }
 
 function closeById(id) {

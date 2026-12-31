@@ -210,12 +210,13 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_session_open',
-    description: 'Open a persistent shell session: one long-lived `ssh -T <alias> sh -i` child; cd and env vars persist across ssh_session_exec calls. Lives as long as the MCP server. No PTY: interactive/fullscreen programs do not work.',
+    description: 'Open a persistent shell session: one long-lived `ssh -T <alias> sh -i` child; cd and env vars persist across ssh_session_exec calls. Lives as long as the MCP server. No PTY by default: interactive/fullscreen programs do not work. `mode: \'pty\'` opens `ssh -tt <alias>` with a remote terminal instead (vim, top, sudo prompts; commands run through a child shell so cd/export do not persist; one command at a time).',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
         timeoutSec: { type: 'number', description: 'How long to wait for the shell to answer (default 15)' },
+        mode: { type: 'string', enum: ['sh', 'pty'], description: 'sh (default): sh -i without PTY. pty: ssh -tt with a remote terminal' },
       },
       required: ['alias'],
       additionalProperties: false,
@@ -237,7 +238,7 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_session_list',
-    description: 'List sessions in this process: { sessions: [{ id, alias, state, startedAt }] } (state is always open; closed sessions are removed).',
+    description: 'List sessions in this process: { sessions: [{ id, alias, mode, state, startedAt }] } (mode is sh or pty; state is always open; closed sessions are removed).',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
