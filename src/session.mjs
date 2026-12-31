@@ -332,6 +332,26 @@ export function execInSession({ id, command, timeoutSec } = {}) {
   return result;
 }
 
+/**
+ * Writes raw text to a PTY session's terminal (keys for a program the last exec left running: vim, less,
+ * sudo's password prompt). Only `mode: 'pty'`; in a sh session stdin is the command stream, so it is refused.
+ * Returns immediately: the bytes go to the ssh child's stdin as given (no newline is added).
+ */
+export function writeToSession({ id, data } = {}) {
+  checkSessionId(id);
+  if (typeof data !== 'string' || !data) throw new Error('data must be a non-empty string');
+  const session = sessions.get(id);
+  if (!session || session.state !== 'open') {
+    const lastCode = session?.exitCode;
+    return { id, error: 'session closed', ...(session ? { exitCode: lastCode } : {}), written: false };
+  }
+  if (session.mode !== 'pty') {
+    return { id, error: 'only pty sessions accept input; in a sh session stdin is the command stream', written: false };
+  }
+  session.child.stdin.write(data);
+  return { id, written: data.length };
+}
+
 /** `{ sessions: [{ id, alias, mode, state, startedAt }] }` in open order. */
 export function listSessions() {
   return { sessions: [...sessions.values()].map(({ id, alias, mode, state, startedAt }) => ({ id, alias, mode, state, startedAt })) };

@@ -112,9 +112,9 @@ const { callTool, toolDefinitions } = await import('../src/tools.mjs');
 
 // ssh_exec description mentions the session reuse
 assert.match(toolDefinitions.find((t) => t.name === 'ssh_exec').description, /Reuses an open ssh session.*via:'session'/);
-assert.equal(toolDefinitions.length, 21);
+assert.equal(toolDefinitions.length, 22);
 
-for (const name of ['ssh_session_open', 'ssh_session_exec', 'ssh_session_list', 'ssh_session_close']) {
+for (const name of ['ssh_session_open', 'ssh_session_exec', 'ssh_session_list', 'ssh_session_close', 'ssh_session_input']) {
   assert.ok(toolDefinitions.some((t) => t.name === name), `${name} is defined`);
 }
 await assert.rejects(callTool('ssh_session_open', { alias: 'ghost' }), /unknown alias: ghost/);
@@ -144,6 +144,11 @@ assert.equal(parsePtyOutput('junkframe\r\nhello\r\n', 'p1'), null);
 assert.equal(parsePtyOutput('junkframe\r\n__SSHCTL_PTY_p1__ ', 'p1'), null);
 assert.deepEqual(parsePtyOutput('junkframe\r\nx\r\n__SSHCTL_PTY_p1__ 127\r\n', 'p1'), { output: 'x\r', exitCode: 127 });
 assert.equal(parsePtyOutput('junkframe\r\nx\r\n__SSHCTL_PTY_p2__ 0\r\n', 'p1'), null);
+
+// ssh_session_input: a PTY session accepts text; a sh session and unknown ids are refused (never throw)
+assert.deepEqual(await callTool('ssh_session_input', { id: 's-00000000', data: 'x' }), { id: 's-00000000', error: 'session closed', written: false });
+await assert.rejects(callTool('ssh_session_input', { id: 's-00000000', data: '' }), /data/);
+await assert.rejects(callTool('ssh_session_input', { id: 1, data: 'x' }), /id must be/);
 
 // execOnHost auto-open: with ssh unavailable (empty PATH), openSession fails, so it falls back to runSsh;
 // the result still has the ssh_exec shape (no via) and adds exitCodeName.

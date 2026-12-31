@@ -6,7 +6,7 @@ import { readRemote, writeRemote } from './files.mjs';
 import { probe } from './probe.mjs';
 import { exitCodeName, localSpec, remoteSpec, runScp, runSsh } from './runner.mjs';
 import { latestSnapshots, listSnapshots, saveSnapshot } from './snapshot.mjs';
-import { claimSession, closeSession, dropSession, execInSession, listSessions, openSession, sessionFor, shouldUseSession, toExecResult } from './session.mjs';
+import { claimSession, closeSession, dropSession, execInSession, listSessions, openSession, sessionFor, shouldUseSession, toExecResult, writeToSession } from './session.mjs';
 import { closeTunnel, listTunnels, startTunnel } from './tunnel.mjs';
 
 const aliasSchema = { type: 'string', description: 'Alias from ~/.ssh/config' };
@@ -251,6 +251,19 @@ export const toolDefinitions = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'ssh_session_input',
+    description: "Write raw text to a PTY session's terminal (mode: 'pty' only): keys for a program the last ssh_session_exec left running (vim, less, sudo's password prompt). Text is sent as given without a newline; the reply arrives in the next ssh_session_exec result.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Session id of a pty session' },
+        data: { type: 'string', description: 'Raw keystrokes or text to write to the terminal' },
+      },
+      required: ['id', 'data'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function listHosts({ query } = {}) {
@@ -376,6 +389,7 @@ const handlers = {
   ssh_session_exec: execSessionAudited,
   ssh_session_list: listSessions,
   ssh_session_close: closeSession,
+  ssh_session_input: writeToSession,
 };
 
 export async function callTool(name, args = {}) {
