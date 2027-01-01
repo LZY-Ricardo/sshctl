@@ -1,161 +1,311 @@
 # sshctl
 
-Small zero-dependency Node.js stdio MCP server + CLI to let AI agents (Codex, DeepSeek Harness, Claude Code) operate servers listed in `~/.ssh/config`.
+Run commands, transfer files, and check Linux hosts from an AI client or a terminal. sshctl is a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server and CLI built on Node.js and OpenSSH.
 
-- No npm dependencies. Auth is done by the system `ssh.exe` / `scp.exe` using the alias, so `IdentityFile`, `ProxyJump`, `StrictHostKeyChecking` etc. from `~/.ssh/config` apply automatically.
-- Config source: `~/.ssh/config` (override with env `SSHCTL_CONFIG`). Wildcard `Host *` blocks are ignored; only concrete aliases are listed and accepted. To keep a concrete `Host` block out of sshctl (e.g. a `Host github.com` git entry), add a comment containing `sshctl:ignore` — on the header line (`Host github.com  # sshctl:ignore`) or as a comment line inside the block. The whole block is skipped: its aliases are not listed and are rejected as `unknown alias`.
-- Never accepts raw host/IP/port/user. Only aliases parsed from the config, validated with `/^[A-Za-z0-9._-]+$/`.
+Use your existing SSH aliases and keys. The MCP server reuses a shell for repeated commands on the same host, runs jobs across multiple hosts in parallel, and returns structured results with exit codes and timing.
 
-## Tools
+[Quick start](#quick-start) · [MCP setup](#mcp-setup) · [CLI](#cli) · [Tool reference](#tool-reference) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
-| tool | params | returns |
-|---|---|---|
-| `ssh_list` | `{ query? }` | `{ hosts: [{ alias, host, user, port }] }` (no IdentityFile) |
-| `ssh_exec` | `{ alias, command, timeoutSec?, stdin?, saveOutputTo? }` | `{ exitCode, exitCodeName, stdout, stderr, durationMs, timedOut, truncated, via?, outputFile? }` (default 60s, killed on timeout; stdout/stderr each capped at 200 KiB — the first 200 KiB is kept and `truncated: true` is set when either stream was cut, the rest is drained and dropped). `stdin` (string ≤ 1 MiB) is piped to the remote command. `saveOutputTo` (local file path, not a directory) writes the full stdout there (up to 20 MiB) and returns `outputFile`. `exitCodeName`: `ok` 0, `error` 1, `misuse` 2, `not executable` 126, `command not found` 127, `interrupted` 130, `ssh error` 255, `exit <n>` otherwise, `spawn failed` for null, `timeout` when killed. Reuses an open ssh session for the alias (auto-opens on first use, ~150ms per call after that) and sets `via: 'session'`; in that mode stderr is merged into `stdout` and `stderr` is `''`. `stdin`/`saveOutputTo` always use a fresh `runSsh` connection (no `via`) |
-| `ssh_read` | `{ alias, path, offset?, limit? }` | `{ alias, path, content, lines, truncated }` — numbered lines from `awk` in one ssh call (default offset 1, limit 200); `lines` is the file's total `wc -l`; remote failure → `{ alias, path, error }` |
-| `ssh_write` | `{ alias, path, content }` | `{ alias, path, ok, bytes }` — base64 → `<path>.sshctl.tmp.$$` → `mv`, one ssh call; `content` ≤ 1 MiB |
-| `ssh_cron_list` | `{ alias }` | `{ alias, entries: [{ line, schedule, command }] }` from `crontab -l` (blank, comment and `NAME=value` lines skipped) |
-| `ssh_cron_add` | `{ alias, schedule, command }` | `{ alias, ok, line, duplicate? }` — 5-field schedule (`*`, `*/5`, `1,2,3`, `1-5`, `MON-FRI`), single-line command; an identical line is not added twice (audit `command` is `<schedule> <command>`, cut at 500 chars) |
-| `ssh_cron_remove` | `{ alias, line }` | `{ alias, ok, removed }` — removes exact whole-line matches; `removed` is false when the line was not there (audit `command` is the line) |
-| `ssh_upload` | `{ alias, localPath, remotePath }` | `{ ok, exitCode, stderr, durationMs, timedOut, truncated }` |
-| `ssh_download` | `{ alias, remotePath, localPath }` | `{ ok, exitCode, stderr, durationMs, timedOut, truncated }` |
-| `ssh_probe` | `{ alias, timeoutSec? }` | one ssh round-trip: status object (shape below); ssh failure gives `{ alias, error, exitCode, durationMs }`. Success also appends a snapshot |
-| `ssh_cluster` | `{ aliases, command, timeoutSec?, concurrency? }` | `{ results: [{ alias, exitCode, stdout, stderr, durationMs, timedOut, truncated, via?, exitCodeName? } \| { alias, error }] }` in input order; concurrency default 4, max 16; same 200 KiB per-stream cap as `ssh_exec`; each host goes through `execOnHost`, so it reuses/auto-opens sessions like `ssh_exec` |
-| `ssh_tunnel` | `{ alias, localPort?, remoteHost, remotePort }` | `{ id, alias, localPort, remoteHost, remotePort, state: 'running' }` or `{ error: 'tunnel failed: ...' }`; `localPort` defaults to a free port. Detached: survives the MCP server |
-| `ssh_tunnel_list` | `{}` | an array `[{ id, alias, localPort, remoteHost, remotePort, state, pid?, startedAt?, exitCode? }]` (`state: 'running'` or `'exited'`); an exited tunnel is reported once as `state: 'exited'` and then pruned from `tunnels.json` |
-| `ssh_tunnel_close` | `{ id }` | `{ closed: boolean }` |
-| `ssh_snapshot` | `{ alias, limit? }` | `{ alias, count, snapshots: [...] }` last N probes oldest→newest (default 20, max 200); missing file → `count: 0` |
-| `ssh_snapshot_all` | `{}` | `{ snapshots: { alias: latestEntry } }` |
-| `ssh_audit` | `{ alias?, limit? }` | `{ entries: [...], count }` last audit lines oldest→newest (default 50, max 500); `alias` must resolve |
-| `ssh_session_open` | `{ alias, timeoutSec?, mode? }` | `{ id, alias, state: 'open' }` or `{ error }` — starts one long-lived `ssh -T <alias> sh -i` (or `ssh -tt <alias>` with `mode: 'pty'`) and waits up to `timeoutSec` (default 15) for the shell to answer |
-| `ssh_session_exec` | `{ id, command, timeoutSec? }` | `{ id, output, exitCode, durationMs, timedOut }` — `output` has stdout and stderr merged; on error shapes see Sessions (`exitCode: 3+` = shell could not parse/frame the command) |
-| `ssh_session_list` | `{}` | `{ sessions: [{ id, alias, mode, state: 'open', startedAt }] }` — sessions of this process only, including ones auto-opened by `ssh_exec` (`mode` is `sh` or `pty`) |
-| `ssh_session_close` | `{ id }` | `{ closed: boolean }` — kills the ssh child and drops the session |
-| `ssh_session_input` | `{ id, data }` | `{ id, written }` or `{ id, error, written: false }` — PTY sessions only: writes `data` (raw keys/text, no newline added) to the terminal of a program the last `ssh_session_exec` left running (vim, less, sudo prompt); the reply shows up in the next exec result. A sh session refuses (stdin is its command stream) |
+## Quick start
 
-`ssh_exec` runs `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=600 -o ControlPath=<tmpdir>/sshctl-cm-%C <alias> <command>`; the scp tools pass the same `-o` options. `%C` is OpenSSH's hash of host+port+user, so repeated calls to one alias should reuse the first connection. Set `SSHCTL_NO_MUX=1` to drop the ControlMaster options. `ssh_tunnel` runs `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -N -L 127.0.0.1:<localPort>:<remoteHost>:<remotePort> <alias>` (no mux options) and waits up to 5s for the local port to accept TCP before returning. All via `spawn(..., { shell: false })`.
+You need Node.js 18 or later and OpenSSH (`ssh` and `scp` on your PATH). The examples use a Linux host named `web` and a remote POSIX shell. Replace `web` with your own SSH alias.
 
-On Windows OpenSSH 9.5p2 the `ControlPath=<path>` option is rejected at connect time (`getsockname failed: Not a socket` / `Read from remote host ...: Unknown error`, exit -1); without an explicit ControlPath, ControlMaster is accepted but gives no speedup on that build. When ssh fails with `getsockname failed` / `not a socket` / `ControlPath` / `multiplexing` / `ControlMaster` in stderr, `runSsh` retries that call once without the mux options and remembers `muxSupported = false` for the rest of the process (so no further calls pay the failed-attempt latency).
+### 1. Install from source
 
-### Snapshots
+Clone the repository with Git into a directory you plan to keep. The source runs directly with Node.js and has zero npm dependencies.
 
-After every successful `ssh_probe` (not on error), one JSON line `{ ts, alias, ...probeResult }` is appended to `%USERPROFILE%\.sshctl\snapshots\<alias>.jsonl` (dir created 0700; override the base dir with env `SSHCTL_DATA_DIR`). `ssh_snapshot` / `ssh_snapshot_all` read it for the dashboard.
-
-### Tunnels
-
-Tunnels are **detached** `ssh -N` processes (`detached: true`, `windowsHide: true`, stdio ignored after the 5s port wait), recorded in `%USERPROFILE%\.sshctl\tunnels.json` (`SSHCTL_DATA_DIR` override; atomic tmp+rename) as `[{ id, alias, localPort, remoteHost, remotePort, pid, startedAt }]`. They survive the MCP server and the CLI process: stop one with `ssh_tunnel_close { id }` (MCP) or `sshctl tunnel-close <id>` (CLI, exit 0 when closed, 1 when the id was unknown). `ssh_tunnel_list` checks each pid with `process.kill(pid, 0)` and, on Windows, also requires `tasklist` to report its image as `ssh.exe` (a reused pid belongs to some other program, so it is not treated as the tunnel): alive → `state: 'running'`, dead → `state: 'exited'` reported once and removed from the file. If `tasklist` itself fails (timeout, missing), a live pid is assumed to be the tunnel (a stderr warning is printed) rather than pruning or killing it. `sshctl tunnel` prints the JSON line and exits; the ssh process keeps running. `remoteHost` accepts only `[A-Za-z0-9.:-]+`; it is resolved by the remote sshd.
-
-### Sessions
-
-`ssh_session_open` spawns one `ssh -T -o BatchMode=yes -o ConnectTimeout=10 <alias> sh -i` child (no PTY) and frames each `ssh_session_exec` command onto its stdin: `{ <command>; } 2>&1; __sshctl_rc=$?; printf '\n__SSHCTL_DONE_<nonce>__ %d\n' "$__sshctl_rc"`. The child's stdout is parsed for the sentinel line — everything before it is `output` (stdout and stderr merged, like a terminal) — and that exit code is `exitCode`. On timeout the session is killed and removed and `{ id, error: 'timeout', output: <partial>, timedOut: true }` is returned; if the child died the call returns `{ id, error: 'session closed', exitCode: <last> }`. Execs on one session are queued (one remote command at a time, in call order).
-
-- State persists: `cd`, `export` and any other top-level shell change carry over to the next `ssh_session_exec` on the same session. Each exec costs one round trip (~150 ms measured on `zgocloud`), not a new SSH handshake (~2 s).
-- One session is one ssh connection: it lives as long as the MCP server process (the child dies with it). Use `ssh_session_list` / `ssh_session_close`; `sshctl session-open <alias>` keeps the CLI process in the foreground and reads commands from stdin (one JSON reply per line, Ctrl+C or EOF ends it).
-- No PTY by default: interactive / fullscreen programs (vim, top, less, sudo password prompts, `ssh` inside the session) do not work in a `sh` session. Commands read from stdin are not supported (stdin is the command stream). Use `mode: 'pty'` (below) when a terminal is needed.
-- **PTY sessions** (`ssh_session_open { alias, mode: 'pty' }`, CLI `sshctl session-open <alias> pty`): the child is `ssh -tt -o BatchMode=yes -o ConnectTimeout=10 <alias>`, so the remote side is a real terminal (`tty` → `/dev/tty`, `/dev/pts/N`, `$TERM` from the local client). Each exec sends one line: `stty -echo` and a base64 sh script written to `/tmp/.sshctl_rc_<nonce>.run`; the script decodes the command into a temp file, runs it with `</dev/tty >/dev/tty 2>&1` (so `isatty`/`tty`/full-screen programs see the terminal), writes the exit code to a temp file, and prints the marker line `__SSHCTL_PTY_<nonce>__ <code>`. `output` is the bytes between the echoed frame line and the marker (CRLF as the terminal prints it); the marker line is the exit code. The echoed frame line and the trailing prompt stay out of `output`. The command reads the terminal as its stdin. No `ssh_exec` auto-reuse of a PTY session (a later `ssh_session_exec` still works): `sessionFor` skips `mode: 'pty'`. Commands always run in a child shell, so `cd`/`export` do NOT persist in a PTY session. Opening relies on `/dev/tty` existing on the remote. **Input**: while an exec is pending (e.g. `vi`, `less`, `sudo` waiting for a key/password), call `ssh_session_input { id, data }` to type raw keys into the terminal — the bytes go straight to the ssh child's stdin, and whatever the program printed shows up when the pending exec's marker arrives. With MCP this needs a client that can issue a tool call while another one is in flight; `ssh_session_exec` on a session with a pending exec queues behind it.
-- `sh` is dash (Debian/Ubuntu `/bin/sh`). Plain commands (`echo`, `cd`, `export`, pipes, `&&`) run at the session shell's top level so `cd`/`export` persist. A command containing quotes, `#`, backslash, parens or a newline is base64-wrapped and runs as a script through `sh`, so `cd`/`export` inside such a command do NOT persist and `exit` only ends the wrapper (run plain `cd /tmp`, `export FOO=bar` to change the session). A command with unbalanced quotes gives `exitCode: 2` and does not break the session.
-- The session shell is started with `-i` (interactive `sh`): without it, a `sh` reading commands from a pipe runs each line in a subshell and `cd`/`export` are lost. dash prints `can't access tty; job control turned off` and `# ` prompts on stderr; both stay out of `output`. The next frame is only written after the sentinel arrives (`sh -i` would otherwise hand the next line to the running command as its stdin). Commands whose output waits on stdin should end with `</dev/null`.
-- `ssh_exec`-style audit: every `ssh_session_exec` appends one audit line with `tool: 'ssh_session_exec'`, `alias`, `command`, `ok`, `exitCode`, `durationMs` (an unknown session id is audited with `alias: null`).
-- `ssh_exec` auto-reuse: `execOnHost` (also `ssh_cluster`, per host) looks for an open session for the alias with `sessionFor(alias)`. None → it auto-opens one (`openSession`, one shared in-flight open per alias via a `pendingOpens` map, so parallel first calls make one ssh connect) and runs the command there; later calls reuse it (~150 ms). Results carry `via: 'session'`, `stderr: ''` and stderr merged into `stdout`. `stdin`/`saveOutputTo` skip the session and use fresh `runSsh`. If the session cannot be opened, or the session is closed mid-call, the call falls back to `runSsh` once. A `ssh_exec` timeout kills and drops the session (`timedOut: true`, `via: 'session'`, stderr note). Auto-opened sessions are real sessions: `ssh_session_list` shows them, `ssh_session_close` closes them, and a later `ssh_exec` re-opens one. `ssh_probe`, `ssh_read`, `ssh_write`, `ssh_cron_*` never use sessions.
-
-### Audit log
-
-Every `ssh_exec`, `ssh_session_exec`, `ssh_cluster` (one line per host), `ssh_upload`, `ssh_download`, `ssh_read`, `ssh_write`, `ssh_cron_list`, `ssh_cron_add` and `ssh_cron_remove` appends one JSON line to `%USERPROFILE%\.sshctl\audit.jsonl` (`SSHCTL_DATA_DIR` override, dir 0700):
-
-```json
-{ "ts": "<ISO>", "tool": "ssh_exec", "alias": "zgocloud", "ok": true, "exitCode": 0, "durationMs": 1970, "command": "uptime" }
+```sh
+git clone https://github.com/LZY-Ricardo/sshctl.git
+cd sshctl
+node bin/sshctl.mjs list
 ```
 
-`ok` = `exitCode === 0 && !timedOut`. `command` (exec/cluster/cron-add/cron-remove) is verbatim, truncated to 500 chars; read/write log `path`; upload/download log `localPath` and `remotePath` instead. `cron_list` logs neither. If the tool fails before ssh runs (e.g. `ssh.exe` cannot be spawned), a line with `ok: false`, `exitCode: null`, `durationMs: 0` is still written and the error is rethrown; for `ssh_cluster` such a host becomes `{ alias, error }` in the results. A failed audit write prints a warning on stderr and never fails the tool call. Read it with `ssh_audit { alias?, limit? }` or `sshctl audit [alias] [limit]`.
+You can also choose **Code → Download ZIP** on [GitHub](https://github.com/LZY-Ricardo/sshctl), extract the archive, and run `node bin/sshctl.mjs list` from the extracted directory.
 
-### Periodic probe collector
+`list` reads your local SSH config without connecting to any hosts. Look for your alias in the `hosts` array. If the array is empty, add a concrete entry to `~/.ssh/config` (on Windows, `%USERPROFILE%\.ssh\config`). Use your own hostname and account in place of these examples.
 
-Set `SSHCTL_COLLECT_SEC=<seconds>` and the MCP server probes every alias in `~/.ssh/config` every N seconds (one immediate tick at start, 250ms stagger, successful probes saved as snapshots like `ssh_probe`). The timer is unref'd, so the MCP server still exits when stdin closes. Or run it in the foreground / from Task Scheduler: `sshctl collect [intervalSec]` (prints one stderr line per tick; Ctrl+C stops it). Absent or `0` → off.
+```sshconfig
+Host web
+    HostName web.example.com
+    User deploy
+```
 
-`sshctl collect --once` does one pass and exits: prints the summary array `[{ alias, ok, error? }]` to stdout (stderr gets the per-alias log lines) and exits 0 when every alias ok, 1 otherwise. This is what a Task Scheduler entry should run — the looping `collect` never exits, so a scheduled trigger would stack processes. On this machine: task `sshctl-collect`, every 5 minutes, `"<node.exe>" "D:\Projects\sshctl\bin\sshctl.mjs" collect --once`.
+### 2. Check the connection
 
-### `ssh_probe` output
+For a new host, connect with `ssh web` first and verify the host key. sshctl uses `BatchMode=yes`, so authentication must succeed without a prompt. Load your key into your SSH agent if needed.
+
+```sh
+ssh -o BatchMode=yes web hostname
+node bin/sshctl.mjs exec web hostname
+```
+
+The second command should return JSON with `exitCode: 0` and the same hostname in `stdout`. You can now use the [CLI](#cli) directly or connect an MCP client.
+
+## MCP setup
+
+Choose one registration method per client. The client launches `node /absolute/path/to/sshctl/bin/sshctl.mjs mcp` and communicates over standard input and output. Keep the checkout at that path.
+
+From the repository root, set `$entry` in your current shell. Run the registration command in that same shell.
+
+**PowerShell**
+
+```powershell
+$entry = (Resolve-Path ./bin/sshctl.mjs).Path
+```
+
+**Bash or Zsh**
+
+```sh
+entry="$PWD/bin/sshctl.mjs"
+```
+
+### Magpie
+
+Choose the agents that should receive sshctl. This example enables Codex, DeepSeek Harness, and Claude Code through Magpie.
+
+```sh
+magpie library mcp add sshctl node "$entry" mcp "agents=codex,dsh,claude"
+magpie library mcp show sshctl
+```
+
+Check that `args` contains the absolute script path followed by `mcp` and that `agents` lists your chosen clients.
+
+### Claude Code
+
+Register sshctl directly for your user account across projects.
+
+```sh
+claude mcp add --scope user --transport stdio sshctl -- node "$entry" mcp
+claude mcp get sshctl
+```
+
+### Codex
+
+Register sshctl directly with the Codex CLI.
+
+```sh
+codex mcp add sshctl -- node "$entry" mcp
+codex mcp get sshctl
+```
+
+### Other MCP clients
+
+For clients that use `mcpServers`, merge this entry into the client configuration. Replace the first argument with the absolute path on your machine. Windows paths can use forward slashes, for example `C:/tools/sshctl/bin/sshctl.mjs`.
 
 ```json
 {
-  "alias": "zgocloud",
-  "hostname": "server.api18.com",
-  "os": "Debian GNU/Linux 12 (bookworm)",
-  "kernel": "6.1.0-42-amd64",
-  "uptimeSec": 6178764.77,
-  "load": [0.09, 0.07, 0.01],
-  "cpuCores": 1,
-  "memTotalKb": 947524,
-  "memAvailableKb": 312260,
-  "disks": [{ "mount": "/", "sizeKb": 26021868, "usedKb": 7936128, "availKb": 18085740, "usePct": 31 }],
-  "systemdState": "degraded",
-  "failedUnits": 1,
-  "containers": [{ "name": "sharev", "status": "Up 16 hours" }],
-  "partial": false,
-  "durationMs": 2040
+  "mcpServers": {
+    "sshctl": {
+      "command": "node",
+      "args": ["/absolute/path/to/sshctl/bin/sshctl.mjs", "mcp"]
+    }
+  }
 }
 ```
 
-Numbers are numbers; a missing or unparseable field is `null` and sets `"partial": true` (also true when no disk is reported or `systemdState` is not a known systemd state). `disks` keeps only `/`, `/boot`, `/boot/efi` and real `/dev/...` mounts (overlay, tmpfs, devtmpfs and efivarfs are dropped). `containers` is `[]` when docker is absent or not permitted. On ssh failure (non-zero exit, timeout, empty stdout):
+### Verify the integration
 
-```json
-{ "alias": "zgocloud", "error": "<stderr or 'ssh failed'>", "exitCode": 255, "durationMs": 1042 }
-```
+Reload the client and start a new conversation. Try these prompts in order.
+
+1. “Use sshctl to list my SSH aliases.” Compare the result with `node bin/sshctl.mjs list`.
+2. “Use sshctl to run `hostname` on `web` and report the exit code.” Use the alias from your connection check.
+
+Magpie may display a tool such as `ssh_list` as `sshctl__ssh_list`.
 
 ## CLI
 
-```powershell
-node bin/sshctl.mjs list
-node bin/sshctl.mjs exec zgocloud "uptime"
-node bin/sshctl.mjs upload zgocloud D:\tmp\a.txt /tmp/a.txt
-node bin/sshctl.mjs download zgocloud /tmp/a.txt D:\tmp\a.txt
-node bin/sshctl.mjs read zgocloud /etc/hostname [offset] [limit]
-node bin/sshctl.mjs write zgocloud /tmp/a.txt D:\tmp\a.txt   # contentFile `-` reads stdin
-node bin/sshctl.mjs cron-list zgocloud
-node bin/sshctl.mjs cron-add zgocloud "0 3 * * *" "logrotate /etc/logrotate.conf"
-node bin/sshctl.mjs cron-remove zgocloud "0 3 * * * logrotate /etc/logrotate.conf"
-node bin/sshctl.mjs probe zgocloud
-node bin/sshctl.mjs cluster zgocloud,shvps,hwcloud "hostname"
-node bin/sshctl.mjs tunnel zgocloud 127.0.0.1 22
-node bin/sshctl.mjs tunnel-close zgocloud:41234
-node bin/sshctl.mjs snapshot zgocloud 2
-node bin/sshctl.mjs snapshot-all
-node bin/sshctl.mjs audit [alias] [limit]
-node bin/sshctl.mjs session-open zgocloud   # foreground REPL: each stdin line is a command, Ctrl+C ends
-node bin/sshctl.mjs session-open zgocloud pty   # same, with a remote terminal (mode: 'pty')
-node bin/sshctl.mjs collect [intervalSec]
-node bin/sshctl.mjs collect --once   # one pass, prints a summary array, exits (for Task Scheduler)
-node bin/sshctl.mjs mcp
+Run commands from the repository root. These examples read host information and local history. For the cluster example, replace both aliases with entries from your config.
+
+```sh
+node bin/sshctl.mjs exec web "uptime"
+node bin/sshctl.mjs cluster "web,worker" "hostname"
+node bin/sshctl.mjs read web /etc/os-release 1 10
+node bin/sshctl.mjs probe web
+node bin/sshctl.mjs snapshot web 5
 ```
 
-Prints JSON to stdout. Exit code is ssh's exit code for `exec`/scp failure (and for `probe` when ssh failed), 1 for a failed `cluster` host, 1 for `tunnel-close` when the id was not found, 2 for validation errors. `tunnel` prints the JSON line and exits; the ssh process stays detached until `ssh_tunnel_close`. `collect` runs in the foreground (stderr log per tick) until Ctrl+C.
+<details>
+<summary>All CLI commands and arguments</summary>
 
-## Tests
+Prefix each command with `node bin/sshctl.mjs`. Square brackets mark optional arguments. Quote commands, cron schedules, and paths containing spaces.
 
-```powershell
-node test/config.test.mjs
-node test/probe.test.mjs
-node test/cluster.test.mjs
-node test/snapshot.test.mjs
-node test/tunnel.test.mjs
-node test/audit.test.mjs
-node test/collector.test.mjs
-node test/runner.test.mjs
-node test/files.test.mjs
-node test/cron.test.mjs
-node test/session.test.mjs
+```text
+list
+exec <alias> <command>
+cluster <alias,alias,...> <command>
+session-open <alias> [pty]
+
+read <alias> <remotePath> [offset] [limit]
+write <alias> <remotePath> <localTextFile|->
+upload <alias> <localPath> <remotePath>
+download <alias> <remotePath> <localPath>
+
+cron-list <alias>
+cron-add <alias> <schedule> <command>
+cron-remove <alias> <line>
+tunnel <alias> <remoteHost> <remotePort> [localPort]
+tunnel-close <id>
+
+probe <alias>
+snapshot <alias> [limit]
+snapshot-all
+audit [alias] [limit]
+collect [intervalSec]
+collect --once
+mcp
 ```
 
-## Add to magpie (MCP)
+`write` reads UTF-8 text from a local file or from stdin when the last argument is `-`. `session-open` reads one command per line and prints one JSON reply per command until EOF or Ctrl+C.
 
-```powershell
-magpie library mcp add sshctl node D:\Projects\sshctl\bin\sshctl.mjs mcp -- agents=codex,dsh,claude
+</details>
+
+Commands print JSON to stdout. `exec` propagates the command exit code when available. A failed host makes `cluster` or `collect --once` exit with status 1. Argument errors exit with status 2. For `read` and `write`, check the JSON fields `error` and `ok` respectively, since a remote failure can still produce exit status 0.
+
+## Tool reference
+
+sshctl exposes 22 tools over stdio. Each tool returns JSON encoded as MCP text content. A trailing `?` marks an optional parameter.
+
+### Hosts and commands
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `ssh_list` | `query?` | `hosts` with `alias`, `host`, `user` (if configured), and `port`. Filters by alias or hostname substring. |
+| `ssh_exec` | `alias, command, timeoutSec?, stdin?, saveOutputTo?` | Exit code, output, timing, and [execution flags](#execution-behavior). |
+| `ssh_cluster` | `aliases, command, timeoutSec?, concurrency?` | One entry per alias in `results`, in input order. Runs up to 4 hosts at once by default, capped at 16. |
+
+### Files
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `ssh_read` | `alias, path, offset?, limit?` | `content`, total line count from `wc -l`, and `truncated`. Starts at line 1 and reads up to 200 lines by default. |
+| `ssh_write` | `alias, path, content` | Writes UTF-8 text through a temporary file and rename. Returns `ok` and `bytes`. Input limit 1 MiB. |
+| `ssh_upload` | `alias, localPath, remotePath` | Copies a file to the host with SCP. Returns `ok`, `exitCode`, `stderr`, timing, and truncation flags. |
+| `ssh_download` | `alias, remotePath, localPath` | Copies a file from the host with the same SCP result fields. |
+
+Use SCP for binary files and larger transfers. `ssh_write` sends base64 text in the command line, so operating system argument limits can apply below 1 MiB.
+
+### Sessions
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `ssh_session_open` | `alias, timeoutSec?, mode?` | Session `id`, `alias`, and `state`. Opens in `sh` or `pty` mode with a 15-second default startup timeout. |
+| `ssh_session_exec` | `id, command, timeoutSec?` | Combined `output`, `exitCode`, `durationMs`, and timeout and truncation flags. |
+| `ssh_session_input` | `id, data` | Sends raw keystrokes to a PTY, preserving the supplied line endings. Returns `written`. |
+| `ssh_session_list` | — | Open `sessions` in this process, including automatically opened shells. |
+| `ssh_session_close` | `id` | Stops the session and returns `closed`. |
+
+### Cron and tunnels
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `ssh_cron_list` | `alias` | The remote user's crontab `entries` with `line`, `schedule`, and `command`. |
+| `ssh_cron_add` | `alias, schedule, command` | Adds a five-field schedule and a single-line command. An existing identical line returns `duplicate: true`. |
+| `ssh_cron_remove` | `alias, line` | Removes all exact matches of a line from `ssh_cron_list`. Returns `ok` and `removed`. |
+| `ssh_tunnel` | `alias, localPort?, remoteHost, remotePort` | Opens a local forward and returns its `id`, endpoints, alias, and state. Omitting `localPort` selects a free port. |
+| `ssh_tunnel_list` | — | Array of tunnel records. Exited tunnels appear once before removal. |
+| `ssh_tunnel_close` | `id` | Stops a tunnel by ID and returns `closed`. |
+
+Tunnels bind to `127.0.0.1` and run as detached SSH processes. The SSH server resolves `remoteHost`. Tunnels can outlive the client, so keep the returned ID. For example, close `web:15432` with `node bin/sshctl.mjs tunnel-close web:15432`.
+
+### Monitoring and history
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `ssh_probe` | `alias, timeoutSec?` | Collects Linux host metrics in one SSH command and saves a snapshot on success. |
+| `ssh_snapshot` | `alias, limit?` | Recent snapshots for one alias, oldest first. Default 20, maximum 200. |
+| `ssh_snapshot_all` | — | Latest saved snapshot for each alias with history. |
+| `ssh_audit` | `alias?, limit?` | Recent audit entries, oldest first. Default 50, maximum 500. |
+
+<details>
+<summary>Example probe result</summary>
+
+```json
+{
+  "alias": "web",
+  "hostname": "web.example.com",
+  "os": "Debian GNU/Linux 12 (bookworm)",
+  "kernel": "6.1.0-42-amd64",
+  "uptimeSec": 86400,
+  "load": [0.09, 0.07, 0.01],
+  "cpuCores": 2,
+  "memTotalKb": 2048000,
+  "memAvailableKb": 1300000,
+  "disks": [
+    { "source": "/dev/vda1", "mount": "/", "sizeKb": 40000000, "usedKb": 12000000, "availKb": 28000000, "usePct": 30 }
+  ],
+  "systemdState": "running",
+  "failedUnits": 0,
+  "containers": [{ "name": "api", "status": "Up 2 hours" }],
+  "partial": false,
+  "durationMs": 420
+}
 ```
 
-## Security notes
+Missing metrics can appear as `null`. Check `partial` for missing core metrics, an unrecognized systemd state, or an empty disk list. `containers` includes up to 30 running containers and can be empty when Docker is unavailable. A failed connection returns `alias`, `error`, `exitCode`, and `durationMs`.
 
-- Only aliases present in `~/.ssh/config` are accepted; `*`, `?`, spaces, colons, leading `-` and any non `[A-Za-z0-9._-]` input is rejected.
-- `ssh_list` never returns `IdentityFile` or other options.
-- No shell interpolation; argv arrays only. scp paths starting with `-` are rejected.
-- `BatchMode=yes` means no password prompts; only key/agent auth works.
-- `audit.jsonl` stores command text verbatim (on purpose, for audit); it lives under `~/.sshctl` (dir 0700), not in the repo.
+</details>
+
+## Execution behavior
+
+**Session reuse.** Within one MCP process, `ssh_exec` and `ssh_cluster` automatically open or reuse a shell for each alias. Commands on the same session run in order. Separate CLI invocations have separate session state. To run several commands in a single CLI session, use `node bin/sshctl.mjs session-open web`.
+
+**Shell state.** In the default `sh` mode, simple commands such as `cd /tmp` and `export APP_ENV=test` persist. Commands containing quotes, a newline, or other special characters can run in a child shell, so their state changes stay in that child. PTY mode runs each command in a child shell with a terminal. Sending input to an active program requires an MCP client that can issue `ssh_session_input` while `ssh_session_exec` is pending.
+
+**Output.** Check `exitCode`, `exitCodeName`, `durationMs`, `timedOut`, and `truncated` on `ssh_exec`. With `via: "session"`, `stdout` includes stderr. Supplying `stdin` (up to 1 MiB) or `saveOutputTo` (a local file path) runs a separate SSH command with distinct output streams. Returned text is capped at 204,800 characters per stream. Saved stdout is capped at 20,971,520 characters. Check `fullSaved` to see whether it fit.
+
+**Timeouts and retries.** OpenSSH uses a 10-second connection timeout. Commands default to 60 seconds. A session timeout closes that session. If a shell fails to open or closes during execution, `ssh_exec` can retry through a separate SSH command. For operations with side effects, account for the possibility that the first attempt already ran.
+
+## Configuration
+
+Set environment variables in the process launching sshctl. For an MCP client, use its server environment settings.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SSHCTL_CONFIG` | `~/.ssh/config` | File sshctl reads to discover and validate aliases. OpenSSH still resolves each alias using its own configuration. |
+| `SSHCTL_DATA_DIR` | `~/.sshctl` | Base directory for snapshots, the audit log, and tunnel records. |
+| `SSHCTL_COLLECT_SEC` | `0` | A positive value starts periodic collection in the MCP process and sets the default interval for the CLI collector. |
+| `SSHCTL_NO_MUX` | Unset | Set to `1` to omit ControlMaster options for individual SSH and SCP commands. Persistent shell sessions still work. |
+
+### SSH aliases
+
+sshctl reads explicit `Host` names in the selected file. Put aliases directly in that file because discovery skips `Include` directives, `Match` sections, and wildcard-only entries. Use letters, digits, dots, underscores, and hyphens. A leading hyphen is invalid.
+
+Add `# sshctl:ignore` to a `Host` header or a comment inside the block to exclude every alias in that block from discovery.
+
+```sshconfig
+Host git.example.com  # sshctl:ignore
+    User git
+```
+
+### Scheduled collection
+
+For cron or Windows Task Scheduler, run `node bin/sshctl.mjs collect --once` with the repository as the working directory. It probes each alias in turn, saves successful results, prints a JSON summary, and exits. For a foreground collector, run `node bin/sshctl.mjs collect 300` to start immediately and repeat every five minutes. The CLI interval defaults to 60 seconds when no positive interval is configured.
+
+### Security and local data
+
+The client can run commands with the permissions of your remote SSH account and access local files through transfers. Grant access to trusted clients and use an account with the permissions needed for the task. OpenSSH handles identity files, jump hosts, and host key verification.
+
+| File under `SSHCTL_DATA_DIR` | Contents |
+| --- | --- |
+| `audit.jsonl` | Command, session execution, cluster, file, and cron operations. Entries can include paths and the first 500 characters of command text. Keep secrets out of commands. |
+| `snapshots/<alias>.jsonl` | Timestamped probe results, including hostnames and container names. |
+| `tunnels.json` | Detached tunnel IDs, endpoints, process IDs, and start times. |
+
+Audit writes are best effort. A write failure emits a warning on stderr and the operation continues.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Empty host list or `unknown alias` | Check the account running the client, the [alias rules](#ssh-aliases), and the path in `SSHCTL_CONFIG`. |
+| SSH exits with 255 | Run `ssh -o BatchMode=yes web hostname` under the same account. Check host keys, agent access, and SSH config. |
+| Client cannot start sshctl | Check that the client can find `node`, `ssh`, and `scp`. Use an absolute Node.js executable path if its PATH differs from your terminal. |
+| `ControlPath` or `Not a socket` errors | sshctl retries recognized multiplexing failures once and disables multiplexing for that process. Set `SSHCTL_NO_MUX=1` to skip the first attempt. |
+
+## Contributing
+
+Run the test suite from the repository root with `node --test`. Include the Node.js version, OpenSSH version, and operating system in [bug reports](https://github.com/LZY-Ricardo/sshctl/issues). Redact hostnames and credentials from logs before sharing them.
+
+## License
+
+[MIT](LICENSE) © LZY-Ricardo
