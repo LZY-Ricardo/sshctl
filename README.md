@@ -2,7 +2,7 @@
 
 Run commands, transfer files, and check Linux hosts from an AI client or a terminal. sshctl is a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server and CLI built on Node.js and OpenSSH.
 
-Use your existing SSH aliases and keys. The MCP server reuses a shell for repeated commands on the same host, runs jobs across multiple hosts in parallel, and returns structured results with exit codes and timing.
+Use your existing SSH aliases and keys. The MCP server reuses a shell for repeated commands on the same host, runs jobs across multiple hosts in parallel, and returns structured results with exit codes and optional timing.
 
 [Quick start](#quick-start) · [MCP setup](#mcp-setup) · [CLI](#cli) · [Tool reference](#tool-reference) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
@@ -167,14 +167,25 @@ Commands print JSON to stdout. `exec` and `script` propagate the command exit co
 
 sshctl exposes 24 tools over stdio. Each tool returns JSON encoded as MCP text content. A trailing `?` marks an optional parameter.
 
+### Smaller MCP replies
+
+`ssh_exec`, `ssh_script`, `ssh_batch`, `ssh_cluster` and `ssh_session_exec` return compact successes by default. CLI output and other tools are unchanged.
+
+- `compact: true` keeps exit codes, output and host or command identity. On success it omits timing and transport fields, empty stderr, false timeout/truncation flags and the success exit name. Clients that require those fields should pass `compact: false` or set `SSHCTL_MCP_COMPACT=0` for the server. A per-call setting takes priority.
+- A nonzero or unknown exit, error, timeout, unknown outcome, nonempty separate stderr, capture truncation or incomplete save preserves all available diagnostic fields for the **entire call**, including successful batch or cluster entries. Session stderr is merged into stdout and cannot be detected separately.
+- `maxOutputChars` defaults to **4,096** for `stdout`, `stderr` and `output` **combined across the entire call**, not per host or command. Pass a positive integer to change the budget or `0` to return all captured text for this call only. This applies even on failure and is independent of `compact`. The budget counts UTF-16 code units, not JSON metadata or model tokens.
+- Short streams get their share first. Longer streams retain the start and end of the captured text around `…` when space permits. A tiny budget can leave some streams empty. Affected results and the containing response have `truncated: true`. Hitting the reply budget alone does not switch to full diagnostics.
+
+Example: `{"alias":"web","command":"uptime","compact":false,"maxOutputChars":0}` requests full diagnostics and all captured text. The [per-stream capture limit](#execution-behavior) still applies. Choose the budget before execution; do not replay a side-effecting command to retrieve omitted output. Reply formatting never reruns a command, changes saved files or removes audit timing. Audit truncation refers to the original capture limit, not the smaller reply budget. To avoid transferring large logs over SSH, filter them on the host first.
+
 ### Hosts and commands
 
 | Tool | Parameters | Result |
 | --- | --- | --- |
 | `ssh_list` | `query?` | `hosts` with `alias`, `host`, `user` (if configured), and `port`. Filters by alias or hostname substring. |
-| `ssh_exec` | `alias, command, timeoutSec?, stdin?, saveOutputTo?` | Exit code, output, timing, and [execution flags](#execution-behavior). |
+| `ssh_exec` | `alias, command, timeoutSec?, stdin?, saveOutputTo?` | Exit code, output and optional [diagnostics](#execution-behavior). |
 | `ssh_script` | `alias, script, timeoutSec?` | Multiline Bash with `-e`. Returns the command result with combined `stdout`. |
-| `ssh_batch` | `alias, commands, stopOnError?, timeoutSec?` | 1–32 Bash commands on one host. Returns `ok`, `exitCode`, ordered `results` and timing. |
+| `ssh_batch` | `alias, commands, stopOnError?, timeoutSec?` | 1–32 Bash commands on one host. Returns `ok`, `exitCode`, ordered `results` and optional timing. |
 | `ssh_cluster` | `aliases, command, timeoutSec?, concurrency?` | One entry per alias in `results`, in input order. Runs up to 4 hosts at once by default, capped at 16. |
 
 For example, pass these arguments to `ssh_script` and `ssh_batch` respectively.
@@ -189,7 +200,7 @@ For example, pass these arguments to `ssh_script` and `ssh_batch` respectively.
 
 Both tools require Linux with `/bin/bash`, `/bin/cat` and `/dev/fd`. Supply nonblank, NUL-free source up to 1 MiB of UTF-8 per request. CRLF becomes LF. A quoted here-document on a separate descriptor supplies the source. Programs see EOF on stdin, so `read` and `cat` cannot consume subsequent commands. For a separate input stream use `ssh_exec` with `stdin`. Each child inherits the session directory and environment. Changes to either stay in that child. A background job holding the output pipe open delays completion until it closes or the request times out.
 
-`ssh_batch` sends one frame and runs each entry sequentially in its own Bash process. Each completed result includes zero-based `index`, `exitCode`, `exitCodeName`, `stdout` (including stderr), empty `stderr` and `truncated`. The output cap applies independently. By default, a nonzero status stops the batch and later entries have `skipped: true`. Set `stopOnError: false` to continue. The first nonzero status determines the batch exit code even if a later entry succeeds. A timeout or disconnect preserves completed results, returns available partial output and marks unconfirmed entries `outcomeUnknown: true`.
+`ssh_batch` sends one frame and runs each entry sequentially in its own Bash process. Each completed result includes zero-based `index`, `exitCode` and `stdout` (including stderr). Full results also include `exitCodeName`, empty `stderr` and `truncated`. The output cap applies independently. By default, a nonzero status stops the batch and later entries have `skipped: true`. Set `stopOnError: false` to continue. The first nonzero status determines the batch exit code even if a later entry succeeds. A timeout or disconnect preserves completed results, returns available partial output and marks unconfirmed entries `outcomeUnknown: true`.
 
 ### Files
 
@@ -207,9 +218,9 @@ Reads and writes up to 64 KiB of input use a shared shell with `/dev/fd`. Relati
 | Tool | Parameters | Result |
 | --- | --- | --- |
 | `ssh_session_open` | `alias, timeoutSec?, mode?` | Session `id`, `alias`, and `state`. Opens in `sh` or `pty` mode with a 15-second default startup timeout. |
-| `ssh_session_exec` | `id, command, timeoutSec?` | Combined `output`, `exitCode`, `durationMs`, and timeout and truncation flags. |
+| `ssh_session_exec` | `id, command, timeoutSec?` | Combined `output`, `exitCode` and optional timing and flags. |
 | `ssh_session_input` | `id, data` | Sends raw keystrokes to a PTY, preserving the supplied line endings. Returns `written`. |
-| `ssh_session_list` | — | Open `sessions` in this process, including automatically opened shells. |
+| `ssh_session_list` | — | Open `sessions` with `automatic`, `busy`, `queued` (waiting behind active work), and `idleMs` (zero while busy). |
 | `ssh_session_close` | `id` | Stops the session and returns `closed`. |
 
 ### Cron and tunnels
@@ -267,11 +278,13 @@ Missing metrics can appear as `null`. Check `partial` for missing core metrics, 
 
 **Session reuse.** Within one MCP process, `ssh_exec`, `ssh_cluster`, `ssh_script`, `ssh_batch` and small file operations share a non-PTY `sh -s` session per alias. Concurrent calls share the initial connection and queue on that session. Separate CLI invocations have separate session state. To run several commands in a single CLI session, use `node bin/sshctl.mjs session-open web`.
 
-**Timing.** Command and file results and their audit records report `connectionReused` (an existing or concurrently opening sshctl session), `connectMs` (opening through readiness), `queueMs` (including another caller's pending open), and `totalMs` (server-side elapsed time including setup, queue and checks). `durationMs` retains execution time from dispatch to completion. For independent SSH/SCP processes it includes startup and `connectMs` is `null` because OpenSSH handles the connection internally. Measure around the MCP call to include client transport, audit and JSON overhead.
+**Automatic pool.** Up to 16 automatic shells, including those still opening, are retained by default. At capacity the least recently used idle shell is closed. If all are busy, new aliases wait for capacity; this counts toward `queueMs`, not the execution timeout. After 10 minutes idle a shell is closed and its state is lost. Use `ssh_session_open` and the returned ID for persistent state. Explicit sessions (including PTYs), independent SSH/SCP processes and tunnels are outside the pool. When MCP input closes, sshctl finishes accepted requests and closes both automatic and explicit shells.
+
+**Timing.** Full command results, file results and their audit records report `connectionReused` (an existing or concurrently opening sshctl session), `connectMs` (opening through readiness), `queueMs` (including another caller's pending open), and `totalMs` (server-side elapsed time including setup, queue and checks). `durationMs` retains execution time from dispatch to completion. For independent SSH/SCP processes it includes startup and `connectMs` is `null` because OpenSSH handles the connection internally. Measure around the MCP call to include client transport, audit and JSON overhead.
 
 **Shell state.** In the default `sh` mode, simple commands such as `cd /tmp` and `export APP_ENV=test` persist. Commands containing quotes, a newline, or other special characters can run in a child shell, so their state changes stay in that child. PTY mode runs each command in a child shell with a terminal. Sending input to an active program requires an MCP client that can issue `ssh_session_input` while `ssh_session_exec` is pending.
 
-**Output.** Check `exitCode`, `exitCodeName`, `durationMs`, `timedOut`, and `truncated` on `ssh_exec`. With `via: "session"`, `stdout` includes stderr. Supplying `stdin` (up to 1 MiB) or `saveOutputTo` (a local file path) runs a separate SSH command with distinct output streams. Returned text is capped at 204,800 characters per stream. Saved stdout is capped at 20,971,520 characters. Check `fullSaved` to see whether it fit.
+**Output.** Check `exitCode` on `ssh_exec`. In [compact replies](#smaller-mcp-replies), missing `timedOut` and `truncated` flags mean false. In a shared session, `stdout` includes stderr. Supplying `stdin` (up to 1 MiB) or `saveOutputTo` (a local file path) runs a separate SSH command with distinct output streams. Capture is capped at 204,800 characters per stream before the [MCP reply budget](#smaller-mcp-replies) is applied. Saved stdout is capped at 20,971,520 characters. Check `fullSaved` to see whether it fit.
 
 **Timeouts and retries.** OpenSSH uses a 10-second connection timeout and session keepalives every 15 seconds with two missed replies allowed. After 30 seconds idle, automatic reuse checks the shell with a five-second probe. Before dispatch, a failed probe or a closed queued session allows one reconnect. If setup fails, `ssh_exec` and file operations can use independent SSH. Commands default to 60 seconds after dispatch, with one timeout for the entire batch. A timeout closes the session. After dispatch, a lost reply or timeout gives `outcomeUnknown: true` and sshctl suppresses replay. Remote work may continue. Check its effects before retrying.
 
@@ -285,6 +298,9 @@ Set environment variables in the process launching sshctl. For an MCP client, us
 | `SSHCTL_DATA_DIR` | `~/.sshctl` | Base directory for snapshots, the audit log, and tunnel records. |
 | `SSHCTL_COLLECT_SEC` | `0` | A positive value starts periodic collection in the MCP process and sets the default interval for the CLI collector. |
 | `SSHCTL_NO_MUX` | Unset | Set to `1` to omit ControlMaster options for individual SSH and SCP commands. Persistent shell sessions still work. |
+| `SSHCTL_MAX_AUTO_SESSIONS` | `16` | Maximum automatic shells per process (integer 1–1024). |
+| `SSHCTL_SESSION_IDLE_SEC` | `600` | Automatic idle timeout in seconds (integer 0–2147483). Zero disables idle expiry, not capacity eviction. |
+| `SSHCTL_MCP_COMPACT` | `1` | Set to `0` to disable [compact success replies](#smaller-mcp-replies) by default in MCP. CLI replies are unchanged. |
 
 ### SSH aliases
 

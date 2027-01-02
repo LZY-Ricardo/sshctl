@@ -1,10 +1,27 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { resolveAlias } from './config.mjs';
-import { checkTimeout, MAX_STREAM_CHARS } from './runner.mjs';
+import { checkTimeout, completePrefix, MAX_STREAM_CHARS } from './runner.mjs';
 
 const DEFAULT_TIMEOUT_SEC = 60;
 const DEFAULT_OPEN_TIMEOUT_SEC = 15;
+
+function poolSetting(name, fallback, minimum, maximum) {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= minimum && value <= maximum ? value : fallback;
+}
+
+const maxAutoSessions = poolSetting('SSHCTL_MAX_AUTO_SESSIONS', 16, 1, 1024);
+const idleSeconds = poolSetting('SSHCTL_SESSION_IDLE_SEC', 600, 0, 2147483);
+const capacityWaiters = new Set();
+const idleSessions = new Set();
+
+function capacityChanged() {
+  for (const resume of capacityWaiters) resume();
+  capacityWaiters.clear();
+}
 
 // One ssh -T child per session; sessions live in this process only and die with it.
 const sessions = new Map();
@@ -44,9 +61,13 @@ function drain(streams) {
 }
 
 function recordExit(session) {
+  if (session.state === 'closed') return;
+  clearTimeout(session.idleTimer);
+  idleSessions.delete(session);
   sessions.delete(session.id);
   session.state = 'closed';
   session.onExit?.();
+  if (session.automatic) capacityChanged();
 }
 
 // Same cap as runSsh (runner.js): a session command's output is cut to the first 200 KiB and flagged `truncated`.
@@ -84,7 +105,7 @@ export function feedStdout(session, chunk) {
     session.dropped = 0;
     session.kept = 0;
     session.keptHead = '';
-    session.exec.done({ ...parsed, output, truncated: over });
+    session.exec.done({ ...parsed, output: completePrefix(output), truncated: over });
     return;
   }
   // Head bytes (first MAX_OUTPUT_CHARS of the stream) are kept verbatim in `keptHead`; the rolling buffer only
@@ -167,7 +188,7 @@ function partialOutput(session) {
   const partial = session.keptHead || session.buffer;
   const echo = session.mode === 'pty' ? session.ptyEcho ?? 0 : 0;
   const truncated = session.dropped > 0 || session.buffer.length > MAX_OUTPUT_CHARS;
-  return { output: partial.slice(echo, echo + MAX_OUTPUT_CHARS), truncated };
+  return { output: completePrefix(partial.slice(echo, echo + MAX_OUTPUT_CHARS)), truncated };
 }
 
 function sessionFrame(session, command) {
@@ -211,7 +232,11 @@ function runExec(session, command, timeoutSec) {
   });
 }
 
-export async function openSession({ alias, timeoutSec, mode = 'sh' } = {}) {
+export function openSession(options) {
+  return startSession(options, 'manual');
+}
+
+async function startSession({ alias, timeoutSec, mode = 'sh' } = {}, origin) {
   if (mode !== 'pty' && mode !== 'sh') throw new Error("mode must be 'sh' or 'pty'");
   resolveAlias(alias);
   const waitSec = checkTimeout(timeoutSec, DEFAULT_OPEN_TIMEOUT_SEC);
@@ -220,7 +245,7 @@ export async function openSession({ alias, timeoutSec, mode = 'sh' } = {}) {
   const id = `s-${crypto.randomBytes(4).toString('hex')}`;
   const session = {
     id, alias, mode, child, state: 'open', startedAt: new Date().toISOString(), buffer: '', stderrTail: '', kept: 0, keptHead: '', dropped: 0,
-    queue: Promise.resolve(), ready: false,
+    queue: Promise.resolve(), ready: false, automatic: origin === 'auto', pending: 0,
   };
   sessions.set(id, session);
   attachPipes(session, child);
@@ -236,7 +261,7 @@ export async function openSession({ alias, timeoutSec, mode = 'sh' } = {}) {
   const timing = { connectionReused: false, connectMs, queueMs: 0, totalMs: connectMs };
   if (ready.error || ready.exitCode !== 0 || !writable(session)) {
     closeById(id);
-    const error = session.spawnError?.message ?? (session.stderrTail.trim() || ready.error || 'ssh failed');
+    const error = session.spawnError?.message ?? (completePrefix(session.stderrTail).trim() || ready.error || 'ssh failed');
     return { error, ...timing };
   }
   session.ready = true;
@@ -256,17 +281,47 @@ export function shouldUseSession({ stdin, saveOutputTo }) {
 
 const pendingOpens = new Map();
 
+function reserve(session) {
+  clearTimeout(session.idleTimer);
+  idleSessions.delete(session);
+  session.pending++;
+  return session;
+}
+
+function release(session) {
+  session.pending--;
+  if (!session.automatic || session.pending || session.state === 'closed') return;
+  if (!writable(session)) return closeById(session.id);
+  idleSessions.add(session);
+  if (idleSeconds) session.idleTimer = setTimeout(() => closeById(session.id), idleSeconds * 1000).unref();
+  capacityChanged();
+}
+
+function makeRoom() {
+  const automatic = [...sessions.values()].filter((session) => session.automatic);
+  if (automatic.length < maxAutoSessions) return true;
+  const oldest = idleSessions.values().next().value;
+  return oldest ? closeById(oldest.id) : false;
+}
+
 async function acquire(alias) {
-  const existing = [...sessions.values()].find((session) => session.alias === alias && session.ready && session.mode === 'sh' && writable(session));
-  if (existing) return { session: existing, connectionReused: true, connectMs: 0, queueMs: 0 };
-  const waiting = pendingOpens.get(alias);
   const startedAt = Date.now();
-  const opening = waiting ?? openSession({ alias }).finally(() => pendingOpens.delete(alias));
+  let waiting;
+  while (true) {
+    const existing = [...sessions.values()].find((session) => session.alias === alias && session.ready && session.mode === 'sh' && writable(session));
+    if (existing) return { session: reserve(existing), connectionReused: true, connectMs: 0, queueMs: Date.now() - startedAt };
+    waiting = pendingOpens.get(alias);
+    if (waiting || makeRoom()) break;
+    await new Promise((resume) => capacityWaiters.add(resume));
+  }
+  const queueMs = Date.now() - startedAt;
+  const opening = waiting ?? startSession({ alias }, 'auto').finally(() => pendingOpens.delete(alias));
   if (!waiting) pendingOpens.set(alias, opening);
   const opened = await opening;
+  const session = sessions.get(opened.id);
   return {
-    session: sessions.get(opened.id), error: opened.error, connectionReused: Boolean(waiting && opened.id),
-    connectMs: waiting ? 0 : opened.connectMs, queueMs: waiting ? Date.now() - startedAt : 0,
+    session: session && reserve(session), error: opened.error, connectionReused: Boolean(waiting && opened.id),
+    connectMs: waiting ? 0 : opened.connectMs, queueMs: waiting ? Date.now() - startedAt : queueMs,
   };
 }
 
@@ -274,8 +329,8 @@ function enqueue(session, task) {
   const queuedAt = Date.now();
   const run = () => task(Date.now() - queuedAt);
   const reply = session.queue.then(run);
-  const release = () => undefined;
-  session.queue = reply.then(release, release);
+  const complete = () => release(session);
+  session.queue = reply.then(complete, complete);
   return reply;
 }
 
@@ -335,7 +390,7 @@ export function execInSession({ id, command, timeoutSec } = {}) {
   const session = sessions.get(id);
   if (!session?.ready || !writable(session)) return Promise.resolve({ id, error: 'session closed' });
   const startedAt = Date.now();
-  return enqueue(session, async (queueMs) => {
+  return enqueue(reserve(session), async (queueMs) => {
     const reply = await dispatch(session, command, limitSec);
     return { ...reply, connectionReused: true, connectMs: 0, queueMs, totalMs: Date.now() - startedAt };
   });
@@ -358,10 +413,16 @@ export function writeToSession({ id, data } = {}) {
   return { id, written: data.length };
 }
 
-/** `{ sessions: [{ id, alias, mode, state, startedAt }] }` in open order. */
 export function listSessions() {
   const open = [...sessions.values()].filter((session) => session.ready && writable(session));
-  return { sessions: open.map(({ id, alias, mode, state, startedAt }) => ({ id, alias, mode, state, startedAt })) };
+  return { sessions: open.map(({ id, alias, mode, state, startedAt, automatic, pending, lastUsed }) => ({
+    id, alias, mode, state, startedAt, automatic, busy: pending > 0,
+    queued: Math.max(0, pending - 1), idleMs: pending ? 0 : Math.max(0, Date.now() - lastUsed),
+  })) };
+}
+
+export function closeAllSessions() {
+  for (const id of sessions.keys()) closeById(id);
 }
 
 function closeById(id) {

@@ -6,7 +6,7 @@ import { resolveAlias } from './config.mjs';
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
 const MAX_COMMAND_CHARS = 500;
-const timingKeys = ['via', 'connectionReused', 'connectMs', 'queueMs', 'totalMs', 'outcomeUnknown', 'timedOut', 'truncated'];
+const timingKeys = ['via', 'connectionReused', 'connectMs', 'queueMs', 'totalMs', 'outcomeUnknown', 'timedOut', 'truncated', 'fullSaved', 'saveError'];
 
 export function dataDir() {
   return process.env.SSHCTL_DATA_DIR || path.join(os.homedir(), '.sshctl');

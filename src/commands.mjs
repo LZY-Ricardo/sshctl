@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { exitCodeName, MAX_STDIN_BYTES, MAX_STREAM_CHARS } from './runner.mjs';
+import { completePrefix, exitCodeName, MAX_STDIN_BYTES, MAX_STREAM_CHARS } from './runner.mjs';
 import { runShared } from './session.mjs';
 
 export const MAX_COMMANDS = 32;
@@ -47,7 +47,7 @@ function streamRequest(sources, options) {
 
   function partial() {
     collect(pending);
-    return { output: stdout, truncated, results };
+    return { output: completePrefix(stdout), truncated, results };
   }
 
   function nextExit(index) {
@@ -73,7 +73,7 @@ function streamRequest(sources, options) {
       const index = results.length;
       const exitCode = nextExit(index);
       if (exitCode === null) return;
-      results.push({ index, stdout, stderr: '', exitCode, exitCodeName: exitCodeName(exitCode, false), truncated });
+      results.push({ index, stdout: completePrefix(stdout), stderr: '', exitCode, exitCodeName: exitCodeName(exitCode, false), truncated });
       stdout = '';
       truncated = false;
       if (results.length === sources.length || (options.stopOnError && exitCode !== 0)) {

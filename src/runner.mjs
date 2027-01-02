@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,6 +48,10 @@ export function appendCapped(current, chunk, max) {
   return text.length <= max ? { text, truncated: false } : { text: text.slice(0, max), truncated: true };
 }
 
+export function completePrefix(text) {
+  return /[\uD800-\uDBFF]$/.test(text) ? text.slice(0, -1) : text;
+}
+
 /** Validates `stdin` (optional string ≤ 1 MiB) and `saveOutputTo` (optional non-empty non-directory path) for runChild. */
 function checkChildOptions({ stdin, saveOutputTo }) {
   if (stdin !== undefined && (typeof stdin !== 'string' || Buffer.byteLength(stdin) > MAX_STDIN_BYTES)) {
@@ -54,24 +59,46 @@ function checkChildOptions({ stdin, saveOutputTo }) {
   }
   if (saveOutputTo !== undefined) {
     if (typeof saveOutputTo !== 'string' || !saveOutputTo.trim()) throw new Error('saveOutputTo must be a non-empty string');
-    if (fs.existsSync(saveOutputTo) && fs.statSync(saveOutputTo).isDirectory()) throw new Error(`saveOutputTo is a directory: ${saveOutputTo}`);
+    const target = fs.lstatSync(saveOutputTo, { throwIfNoEntry: false });
+    if (target?.isDirectory()) throw new Error(`saveOutputTo is a directory: ${saveOutputTo}`);
+    if (target && !target.isFile()) throw new Error('saveOutputTo must be a regular file');
+    const parent = path.dirname(saveOutputTo);
+    if (!fs.statSync(parent, { throwIfNoEntry: false })?.isDirectory()) throw new Error('saveOutputTo requires an existing parent directory');
+    fs.accessSync(parent, fs.constants.W_OK);
+    if (target) fs.accessSync(saveOutputTo, fs.constants.W_OK);
+  }
+}
+
+async function saveOutput(destination, text) {
+  const temporary = path.join(path.dirname(destination), `.sshctl-${randomUUID()}.tmp`);
+  const file = await fs.promises.open(temporary, 'wx', 0o600);
+  try {
+    try {
+      await file.writeFile(text);
+    } finally {
+      await file.close();
+    }
+    await fs.promises.rename(temporary, destination);
+  } catch (error) {
+    await fs.promises.rm(temporary, { force: true });
+    throw error;
   }
 }
 
 /** Spawns ssh/scp without a shell. Non-zero exit resolves normally; spawn failure resolves with exitCode null. */
-function runChild(cmd, argv, timeoutSec, options = {}) {
+async function runChild(cmd, argv, timeoutSec, options = {}) {
   checkTimeout(timeoutSec);
   const { stdin, saveOutputTo } = options;
   checkChildOptions(options);
   const startedAt = Date.now();
-  return new Promise((resolve) => {
+  let full = saveOutputTo === undefined ? null : '';
+  let fullCapped = false;
+  const reply = await new Promise((resolve) => {
     let timer;
     let timedOut = false;
     let settled = false;
     const child = spawn(cmd, argv, { shell: false, windowsHide: true });
     let truncated = false;
-    let full = saveOutputTo === undefined ? null : '';
-    let fullCapped = false;
     // Past the cap a stream keeps draining so the child can finish; the excess is dropped.
     const collect = (stream, chunk) => {
       const next = appendCapped(stream.value, chunk, MAX_STREAM_CHARS);
@@ -84,16 +111,14 @@ function runChild(cmd, argv, timeoutSec, options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (full !== null) fs.writeFileSync(saveOutputTo, full);
       resolve({
         exitCode,
-        stdout: out.value,
-        stderr: error ? err.value + error.message + '\n' : err.value,
+        stdout: completePrefix(out.value),
+        stderr: completePrefix(err.value) + (error ? error.message + '\n' : ''),
         durationMs: Date.now() - startedAt,
         timedOut,
         truncated,
-        ...(signal ? { outcomeUnknown: true } : {}),
-        ...(full === null ? {} : { fullSaved: !fullCapped }),
+        ...(signal || timedOut || exitCode === 255 ? { outcomeUnknown: true } : {}),
       });
     };
     child.on('error', (problem) => finish(null, problem));
@@ -103,7 +128,7 @@ function runChild(cmd, argv, timeoutSec, options = {}) {
       if (full !== null && !fullCapped) {
         full += chunk;
         if (full.length > MAX_SAVED_OUTPUT_BYTES) {
-          full = full.slice(0, MAX_SAVED_OUTPUT_BYTES);
+          full = completePrefix(full.slice(0, MAX_SAVED_OUTPUT_BYTES));
           fullCapped = true;
         }
       }
@@ -116,16 +141,27 @@ function runChild(cmd, argv, timeoutSec, options = {}) {
     timer = setTimeout(() => {
       timedOut = true;
       child.kill();
+      for (const stream of child.stdio) stream?.destroy();
+      finish(null);
     }, timeoutSec * 1000);
   });
+  if (full === null) return reply;
+  if (reply.exitCode === null || reply.outcomeUnknown) return { ...reply, fullSaved: false };
+  try {
+    await saveOutput(saveOutputTo, full);
+    return { ...reply, fullSaved: !fullCapped };
+  } catch (error) {
+    if (!error.code) throw error;
+    return { ...reply, fullSaved: false, saveError: error.code };
+  }
 }
 
 async function transfer(program, args, timeoutSec, options) {
+  const startedAt = Date.now();
   const flags = muxSupported ? sshOptions() : BASE_SSH_OPTIONS;
   const reply = await runChild(program, [...flags, ...args], timeoutSec, options);
   if (reply.exitCode === 255 && isMuxUnsupported(reply.stderr)) muxSupported = false;
-  if (reply.timedOut || reply.exitCode === 255) reply.outcomeUnknown = true;
-  return { ...reply, connectionReused: false, connectMs: null, queueMs: 0, totalMs: reply.durationMs };
+  return { ...reply, connectionReused: false, connectMs: null, queueMs: 0, totalMs: Date.now() - startedAt };
 }
 
 /**

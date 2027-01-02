@@ -180,6 +180,18 @@ for (const [r, tag] of JSON.parse(fallbackChild.stdout).map((r, i) => [r, 'call 
 const auditEntries = fs.readFileSync(path.join(childData, 'audit.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 assert.equal(auditEntries.length, 5, 'one ssh_exec audit line per call');
 assert.ok(auditEntries.every((e) => e.tool === 'ssh_exec' && e.exitCode === null), 'audited as ssh_exec, exitCode null');
+const saveOutputTo = path.join(dir, 'saved.txt');
+fs.writeFileSync(saveOutputTo, 'previous');
+const request = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ssh_exec', arguments: { alias: 'alpha', command: 'true', saveOutputTo } } };
+const failedSpawn = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'bin', 'sshctl.mjs'), 'mcp'], {
+  env: { ...process.env, PATH: '', SSHCTL_CONFIG: childConfig, SSHCTL_DATA_DIR: childData, SSHCTL_COLLECT_SEC: '' },
+  input: JSON.stringify(request) + '\n', encoding: 'utf8', timeout: 5000,
+});
+assert.equal(failedSpawn.status, 0, failedSpawn.stderr);
+const saved = JSON.parse(JSON.parse(failedSpawn.stdout).result.content[0].text);
+assert.equal(saved.exitCode, null);
+assert.equal(saved.fullSaved, false);
+assert.equal(fs.readFileSync(saveOutputTo, 'utf8'), 'previous');
 fs.rmSync(dir, { recursive: true, force: true });
 
 console.log('ok');

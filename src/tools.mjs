@@ -4,6 +4,7 @@ import { MAX_COMMANDS, runBatch, runScript } from './commands.mjs';
 import { loadHosts, resolveAlias } from './config.mjs';
 import { cronAdd, cronList, cronRemove } from './cron.mjs';
 import { readRemote, writeRemote } from './files.mjs';
+import { checkOutputOptions, formatOutput, outputOptions } from './output.mjs';
 import { probe } from './probe.mjs';
 import { exitCodeName, localSpec, remoteSpec, runScp, runSsh } from './runner.mjs';
 import { latestSnapshots, listSnapshots, saveSnapshot } from './snapshot.mjs';
@@ -11,7 +12,7 @@ import { closeSession, execInSession, listSessions, openSession, runShared, shou
 import { closeTunnel, listTunnels, startTunnel } from './tunnel.mjs';
 
 const aliasSchema = { type: 'string', description: 'Alias from ~/.ssh/config' };
-const timeoutSchema = { type: 'number', exclusiveMinimum: 0, description: 'Execution timeout in seconds (default 60, one budget per batch after dispatch)' };
+const timeoutSchema = { type: 'number', exclusiveMinimum: 0, description: 'Seconds after dispatch (default 60)' };
 
 export const toolDefinitions = [
   {
@@ -25,15 +26,16 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_exec',
-    description: 'Run a command on a host via system ssh (BatchMode, 10s connect timeout). Reuses an open ssh session for the alias when one exists (auto-opens on first use) and adds `via:\'session\'`. `stdin`/`saveOutputTo` always use a fresh connection.',
+    description: "Run sh. Reuses an open ssh session (via:'session', merged stderr); stdin/saveOutputTo use fresh SSH. Never replay unknown outcomes.",
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
         command: { type: 'string' },
-        timeoutSec: { type: 'number', description: 'Kill after this many seconds (default 60)' },
-        stdin: { type: 'string', description: 'Optional text piped to the remote command (max 1 MiB)' },
-        saveOutputTo: { type: 'string', description: 'Optional local path; the full stdout (up to 20 MiB) is written there' },
+        timeoutSec: { type: 'number', description: 'Default 60' },
+        stdin: { type: 'string', description: 'Text, max 1 MiB' },
+        saveOutputTo: { type: 'string', description: 'Local stdout file. Check fullSaved/saveError; never retry to fix a save error.' },
+        ...outputOptions,
       },
       required: ['alias', 'command'],
       additionalProperties: false,
@@ -41,13 +43,14 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_script',
-    description: 'Run multiline Bash with -e in a child of the shared session. stdin is empty. Returns stdout including stderr, exitCode, truncation, timeout and timing. Script text is excluded from audit.',
+    description: 'Isolated Bash -e, empty stdin, merged stderr. Source excluded from audit.',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
         script: { type: 'string', minLength: 1, description: 'Bash source, up to 1 MiB UTF-8' },
         timeoutSec: timeoutSchema,
+        ...outputOptions,
       },
       required: ['alias', 'script'],
       additionalProperties: false,
@@ -55,7 +58,7 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_batch',
-    description: 'Send commands together (1 MiB total), each in a separate Bash child. Ordered results include index, exitCode and combined stdout or skipped/outcomeUnknown. Command text is excluded from audit.',
+    description: 'Sequential isolated Bash commands (1 MiB total). Ordered results, merged stderr. Source excluded from audit.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -63,6 +66,7 @@ export const toolDefinitions = [
         commands: { type: 'array', minItems: 1, maxItems: MAX_COMMANDS, items: { type: 'string', minLength: 1 } },
         stopOnError: { type: 'boolean', default: true, description: 'Stop after the first nonzero exit' },
         timeoutSec: timeoutSchema,
+        ...outputOptions,
       },
       required: ['alias', 'commands'],
       additionalProperties: false,
@@ -70,12 +74,12 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_read',
-    description: 'Read numbered lines [offset, offset+limit-1] of a remote file (default offset 1, limit 200) in one ssh call. Returns { alias, path, content, lines (total), truncated } or { alias, path, error }.',
+    description: 'Read remote lines, returning content, line count and truncation.',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
-        path: { type: 'string', description: 'Remote file path (absolute or relative)' },
+        path: { type: 'string', description: 'Remote path' },
         offset: { type: 'number', description: 'First line, 1-based (default 1)' },
         limit: { type: 'number', description: 'How many lines (default 200)' },
         timeoutSec: timeoutSchema,
@@ -86,13 +90,13 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_write',
-    description: 'Write up to 1 MiB atomically using a temporary file and rename. Reuses a shell up to 64 KiB. Returns alias, path, ok, bytes and timing.',
+    description: 'Atomically replace remote text (1 MiB max).',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
-        path: { type: 'string', description: 'Remote file path (absolute or relative)' },
-        content: { type: 'string', description: 'Full file content (max 1 MiB)' },
+        path: { type: 'string', description: 'Remote path' },
+        content: { type: 'string', description: 'Full text' },
         timeoutSec: timeoutSchema,
       },
       required: ['alias', 'path', 'content'],
@@ -101,7 +105,7 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_cron_list',
-    description: 'List the remote user crontab entries: { alias, entries: [{ line, schedule, command }] }.',
+    description: 'List remote crontab lines, schedules and commands.',
     inputSchema: {
       type: 'object',
       properties: { alias: aliasSchema },
@@ -111,7 +115,7 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_cron_add',
-    description: 'Append one cron entry (duplicate lines are not added again): { alias, ok, line, duplicate? }.',
+    description: 'Append a crontab entry unless already present.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -125,7 +129,7 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_cron_remove',
-    description: 'Remove every exact match of a crontab line: { alias, ok, removed }.',
+    description: 'Remove all exact matches of a crontab line.',
     inputSchema: {
       type: 'object',
       properties: { alias: aliasSchema, line: { type: 'string', description: 'Exact cron line as shown in entries[].line' } },
@@ -155,12 +159,12 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_probe',
-    description: 'One ssh round-trip: read hostname, OS, kernel, uptime, load, CPU cores, memory, disks, systemd state/failed count and docker containers as a JSON status object. Never throws on remote failure (returns an error object).',
+    description: 'Snapshot Linux host, load, memory, disks, systemd and Docker.',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
-        timeoutSec: { type: 'number', description: 'Kill after this many seconds (default 60)' },
+        timeoutSec: { type: 'number', description: 'Default 60' },
       },
       required: ['alias'],
       additionalProperties: false,
@@ -168,14 +172,15 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_cluster',
-    description: 'Run one command on several aliases from ~/.ssh/config via ssh_exec, bounded concurrency (default 4, max 16). One result per alias in input order; a failing host gives { alias, error }.',
+    description: 'Run one command on multiple hosts. Results follow alias order.',
     inputSchema: {
       type: 'object',
       properties: {
         aliases: { type: 'array', items: aliasSchema, minItems: 1 },
         command: { type: 'string' },
-        timeoutSec: { type: 'number', description: 'Kill each ssh after this many seconds (default 60)' },
+        timeoutSec: { type: 'number', description: 'Per host, default 60' },
         concurrency: { type: 'number', description: 'Parallel hosts (default 4, capped at 16)' },
+        ...outputOptions,
       },
       required: ['aliases', 'command'],
       additionalProperties: false,
@@ -183,7 +188,7 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_tunnel',
-    description: 'Start a background local port forward: ssh -N -L 127.0.0.1:<localPort>:<remoteHost>:<remotePort> <alias>. Returns { id, alias, localPort, remoteHost, remotePort, state } or { error } if ssh fails. Lives as long as the MCP server.',
+    description: 'Forward a local loopback port to a host:port via SSH in the background.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -206,19 +211,19 @@ export const toolDefinitions = [
     description: 'Kill a tunnel started by ssh_tunnel.',
     inputSchema: {
       type: 'object',
-      properties: { id: { type: 'string', description: 'Tunnel id from ssh_tunnel / ssh_tunnel_list' } },
+      properties: { id: { type: 'string', description: 'Tunnel id' } },
       required: ['id'],
       additionalProperties: false,
     },
   },
   {
     name: 'ssh_snapshot',
-    description: 'Last N probe snapshots for an alias, oldest to newest (default 20, max 200).',
+    description: 'Recent probe snapshots, oldest first.',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
-        limit: { type: 'number', description: 'How many entries (default 20, max 200)' },
+        limit: { type: 'number', description: 'Default 20, max 200' },
       },
       required: ['alias'],
       additionalProperties: false,
@@ -231,25 +236,25 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_audit',
-    description: 'Recent command audit entries (ssh_exec, ssh_script, ssh_batch, ssh_session_exec, ssh_cluster per host, ssh_upload, ssh_download, ssh_read, ssh_write, ssh_cron_list, ssh_cron_add, ssh_cron_remove), oldest to newest (default 50, max 500).',
+    description: 'Recent command and file audit records, oldest first.',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
-        limit: { type: 'number', description: 'How many entries (default 50, max 500)' },
+        limit: { type: 'number', description: 'Default 50, max 500' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'ssh_session_open',
-    description: 'Open a persistent shell session: one long-lived `ssh -T <alias> sh -s` child; cd and env vars persist across ssh_session_exec calls. Lives as long as the MCP server. No PTY by default: interactive/fullscreen programs do not work. `mode: \'pty\'` opens `ssh -tt <alias>` with a remote terminal instead (vim, top, sudo prompts; commands run through a child shell so cd/export do not persist; one command at a time).',
+    description: 'Open a persistent sh session or an interactive PTY (child shell per command).',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
-        timeoutSec: { type: 'number', description: 'How long to wait for the shell to answer (default 15)' },
-        mode: { type: 'string', enum: ['sh', 'pty'], description: 'sh (default): sh -s without PTY. pty: ssh -tt with a remote terminal' },
+        timeoutSec: { type: 'number', description: 'Startup, default 15' },
+        mode: { type: 'string', enum: ['sh', 'pty'], description: 'Default sh' },
       },
       required: ['alias'],
       additionalProperties: false,
@@ -257,13 +262,14 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_session_exec',
-    description: 'Run a command in an open session. stderr is merged into output; execs on one session run one at a time (queued). Returns { id, output, exitCode, durationMs, timedOut }. On timeout the session is killed. The shell is `sh`: `cd` and `export` at top level persist; `exit` or `kill $$` ends the session. A command with quotes/#/backslash runs in a child shell, so its cd/export does not persist.',
+    description: 'Queued, merged output. Timeout closes session. Simple cd/export persist in sh; complex commands run in a child shell.',
     inputSchema: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: 'Session id from ssh_session_open' },
+        id: { type: 'string', description: 'Session id' },
         command: { type: 'string' },
-        timeoutSec: { type: 'number', description: 'Kill the session after this many seconds (default 60)' },
+        timeoutSec: { type: 'number', description: 'Default 60' },
+        ...outputOptions,
       },
       required: ['id', 'command'],
       additionalProperties: false,
@@ -271,27 +277,27 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_session_list',
-    description: 'List sessions in this process: { sessions: [{ id, alias, mode, state, startedAt }] } (mode is sh or pty; state is always open; closed sessions are removed).',
+    description: 'Open sessions with automatic, busy, queued and idleMs.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'ssh_session_close',
-    description: 'Kill a session child and remove it: { closed: boolean }.',
+    description: 'Close a shell session.',
     inputSchema: {
       type: 'object',
-      properties: { id: { type: 'string', description: 'Session id from ssh_session_open' } },
+      properties: { id: { type: 'string', description: 'Session id' } },
       required: ['id'],
       additionalProperties: false,
     },
   },
   {
     name: 'ssh_session_input',
-    description: "Write raw text to a PTY session's terminal (mode: 'pty' only): keys for a program the last ssh_session_exec left running (vim, less, sudo's password prompt). Text is sent as given without a newline; the reply arrives in the next ssh_session_exec result.",
+    description: 'Send raw PTY input during execution. No newline added.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Session id of a pty session' },
-        data: { type: 'string', description: 'Raw keystrokes or text to write to the terminal' },
+        data: { type: 'string', description: 'Raw text' },
       },
       required: ['id', 'data'],
       additionalProperties: false,
@@ -309,7 +315,8 @@ export function listHosts({ query } = {}) {
 
 async function execOnHostAudited(tool, { alias, command, timeoutSec, stdin, saveOutputTo }) {
   const fallback = () => runSsh(alias, command, timeoutSec, { stdin, saveOutputTo });
-  const reply = await withAudit({ tool, alias, extra: { command } }, () => {
+  const ok = (reply) => reply.exitCode === 0 && !reply.timedOut && !reply.saveError;
+  const reply = await withAudit({ tool, alias, extra: { command }, ok }, () => {
     if (typeof command !== 'string' || !command.trim()) throw new Error('command must be a non-empty string');
     if (!shouldUseSession({ stdin, saveOutputTo })) return fallback();
     return runShared({ alias, command, timeoutSec, fallback });
@@ -399,8 +406,13 @@ const handlers = {
   ssh_session_input: writeToSession,
 };
 
-export async function callTool(name, args = {}) {
+const commandTools = new Set(toolDefinitions.filter((tool) => tool.inputSchema.properties.compact).map((tool) => tool.name));
+
+export async function callTool(name, args = {}, defaults = {}) {
   const handler = handlers[name];
   if (!handler) throw new Error(`unknown tool: ${name}`);
-  return handler(args ?? {});
+  if (!commandTools.has(name)) return handler(args ?? {});
+  const options = { ...defaults, ...args };
+  checkOutputOptions(options);
+  return formatOutput(await handler(options), options);
 }
