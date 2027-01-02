@@ -7,7 +7,7 @@ import { startMcpServer } from '../src/mcp.mjs';
 import { callTool } from '../src/tools.mjs';
 
 const [cmd, ...rest] = process.argv.slice(2);
-const usage = 'usage: sshctl list | exec <alias> <command> | script <alias> <file|-> | batch <alias> <jsonFile|-> [--continue] | upload <alias> <localPath> <remotePath> | download <alias> <remotePath> <localPath> | read <alias> <path> [offset] [limit] | write <alias> <path> <contentFile|-> | cron-list <alias> | cron-add <alias> <schedule> <command> | cron-remove <alias> <line> | probe <alias> | cluster <alias,alias,...> <command> | tunnel <alias> <remoteHost> <remotePort> [localPort] | tunnel-close <id> | snapshot <alias> [limit] | snapshot-all | audit [alias] [limit] | session-open <alias> [pty] | collect [intervalSec] | collect --once | mcp';
+const usage = 'usage: sshctl list | exec <alias> <command> | script <alias> <file|-> | batch <alias> <jsonFile|-> [--continue] | upload <alias> <localPath> <remotePath> | download <alias> <remotePath> <localPath> | logs <alias> <systemd|docker|file> <target> [lines] [warn|error|all] [context] [--no-dedupe] | read <alias> <path> [offset] [limit] | write <alias> <path> <contentFile|-> | cron-list <alias> | cron-add <alias> <schedule> <command> | cron-remove <alias> <line> | probe <alias> | cluster <alias,alias,...> <command> | tunnel <alias> <remoteHost> <remotePort> [localPort] | tunnel-close <id> | snapshot <alias> [limit] | snapshot-all | audit [alias] [limit] | session-open <alias> [pty] | collect [intervalSec] | collect --once | mcp';
 
 function parseRead(rest) {
   if (rest.length < 2 || rest.length > 4) throw new Error('read needs <alias> <path> [offset] [limit]');
@@ -44,6 +44,16 @@ function parseCli(cmd, rest) {
   if (cmd === 'list') return ['ssh_list', {}];
   if (cmd === 'snapshot-all') return ['ssh_snapshot_all', {}];
   if (cmd === 'read') return parseRead(rest);
+  if (cmd === 'logs') {
+    const disableDedupe = rest.length > 3 && rest.at(-1) === '--no-dedupe';
+    if (disableDedupe) rest.pop();
+    if (rest.length < 3 || rest.length > 6) throw new Error('logs needs alias, source, target and optional lines, level, context and --no-dedupe');
+    const [alias, source, target, lines, level, context] = rest;
+    return ['ssh_logs', {
+      alias, source, target, level, dedupe: !disableDedupe,
+      lines: lines === undefined ? undefined : Number(lines), context: context === undefined ? undefined : Number(context),
+    }];
+  }
   if (cmd === 'write') {
     if (rest.length !== 3) throw new Error('write needs <alias> <path> <contentFile|->');
     return ['ssh_write', { alias: rest[0], path: rest[1], content: readInput(rest[2]) }];
@@ -163,7 +173,7 @@ if (cmd === 'collect') {
     if (tool === 'ssh_session_open') process.exit(1);
     if (tool === 'ssh_cluster') process.exit(result.results.every((r) => r.exitCode === 0) ? 0 : 1);
     if (tool === 'ssh_tunnel' && !result.error) process.exit(0);
-    if (['ssh_exec', 'ssh_script', 'ssh_batch'].includes(tool)) process.exit(result.exitCode ?? 1);
+    if (['ssh_exec', 'ssh_script', 'ssh_batch', 'ssh_logs'].includes(tool)) process.exit(result.exitCode ?? 1);
     if (tool === 'ssh_probe' && result.error) process.exit(typeof result.exitCode === 'number' && result.exitCode !== 0 ? result.exitCode : 1);
     if (tool === 'ssh_cron_list') process.exit(result.error ? 1 : 0);
     if (tool === 'ssh_cron_add' || tool === 'ssh_cron_remove') process.exit(result.ok ? 0 : 1);

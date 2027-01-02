@@ -1,9 +1,11 @@
+import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import { stopCollector } from './collector.mjs';
 import { outputOptions } from './output.mjs';
 import { closeAllSessions } from './session.mjs';
 import { callTool, toolDefinitions } from './tools.mjs';
 
+const { version } = createRequire(import.meta.url)('../package.json');
 const SUPPORTED_VERSIONS = ['2024-11-05'];
 const outputDefaults = {
   compact: outputOptions.compact.default,
@@ -24,7 +26,7 @@ async function handle(request) {
     const asked = params?.protocolVersion;
     ok(id, {
       protocolVersion: SUPPORTED_VERSIONS.includes(asked) ? asked : SUPPORTED_VERSIONS[0],
-      serverInfo: { name: 'sshctl', version: '0.8.0' },
+      serverInfo: { name: 'sshctl', version },
       capabilities: { tools: {} },
     });
   } else if (method === 'tools/list') {

@@ -120,6 +120,7 @@ Run commands from the repository root. These examples read host information and 
 node bin/sshctl.mjs exec web "uptime"
 node bin/sshctl.mjs cluster "web,worker" "hostname"
 node bin/sshctl.mjs read web /etc/os-release 1 10
+node bin/sshctl.mjs logs web systemd nginx.service 100 warn 2
 node bin/sshctl.mjs probe web
 node bin/sshctl.mjs snapshot web 5
 ```
@@ -138,6 +139,7 @@ cluster <alias,alias,...> <command>
 session-open <alias> [pty]
 
 read <alias> <remotePath> [offset] [limit]
+logs <alias> <systemd|docker|file> <target> [lines] [warn|error|all] [context] [--no-dedupe]
 write <alias> <remotePath> <localTextFile|->
 upload <alias> <localPath> <remotePath>
 download <alias> <remotePath> <localPath>
@@ -161,22 +163,71 @@ mcp
 
 </details>
 
-Commands print JSON to stdout. `exec` and `script` propagate the command exit code when available. `batch` returns the first nonzero exit code. An unknown outcome, a failed host in `cluster` or a failed `collect --once` gives status 1. Argument errors exit with status 2. For `read` and `write`, check the JSON fields `error` and `ok` respectively, since a remote failure can still produce exit status 0.
+Commands print JSON to stdout. `exec`, `script` and `logs` propagate the command exit code when available. `batch` returns the first nonzero exit code. An unknown outcome, a failed host in `cluster` or a failed `collect --once` gives status 1. Argument errors exit with status 2. For `read` and `write`, check the JSON fields `error` and `ok` respectively, since a remote failure can still produce exit status 0.
 
 ## Tool reference
 
-sshctl exposes 24 tools over stdio. Each tool returns JSON encoded as MCP text content. A trailing `?` marks an optional parameter.
+sshctl exposes 26 tools over stdio. Each tool returns JSON encoded as MCP text content. A trailing `?` marks an optional parameter.
 
 ### Smaller MCP replies
 
-`ssh_exec`, `ssh_script`, `ssh_batch`, `ssh_cluster` and `ssh_session_exec` return compact successes by default. CLI output and other tools are unchanged.
+`ssh_exec`, `ssh_script`, `ssh_batch`, `ssh_cluster`, `ssh_session_exec` and `ssh_logs` return compact successes by default. CLI output and other tools are unchanged.
 
 - `compact: true` keeps exit codes, output and host or command identity. On success it omits timing and transport fields, empty stderr, false timeout/truncation flags and the success exit name. Clients that require those fields should pass `compact: false` or set `SSHCTL_MCP_COMPACT=0` for the server. A per-call setting takes priority.
 - A nonzero or unknown exit, error, timeout, unknown outcome, nonempty separate stderr, capture truncation or incomplete save preserves all available diagnostic fields for the **entire call**, including successful batch or cluster entries. Session stderr is merged into stdout and cannot be detected separately.
 - `maxOutputChars` defaults to **4,096** for `stdout`, `stderr` and `output` **combined across the entire call**, not per host or command. Pass a positive integer to change the budget or `0` to return all captured text for this call only. This applies even on failure and is independent of `compact`. The budget counts UTF-16 code units, not JSON metadata or model tokens.
-- Short streams get their share first. Longer streams retain the start and end of the captured text around `…` when space permits. A tiny budget can leave some streams empty. Affected results and the containing response have `truncated: true`. Hitting the reply budget alone does not switch to full diagnostics.
+- Short streams get their share first. Longer streams retain the start and end around `…` when space permits, except that [log previews](#recent-logs) can select distinct events. A tiny budget can leave some streams empty. Affected results and the containing response have `truncated: true`. Hitting the reply budget alone does not switch to full diagnostics.
 
-Example: `{"alias":"web","command":"uptime","compact":false,"maxOutputChars":0}` requests full diagnostics and all captured text. The [per-stream capture limit](#execution-behavior) still applies. Choose the budget before execution; do not replay a side-effecting command to retrieve omitted output. Reply formatting never reruns a command, changes saved files or removes audit timing. Audit truncation refers to the original capture limit, not the smaller reply budget. To avoid transferring large logs over SSH, filter them on the host first.
+Example: `{"alias":"web","command":"uptime","compact":false,"maxOutputChars":0}` requests full diagnostics and all captured text. The [per-stream capture limit](#execution-behavior) still applies. Use `ssh_output` to read budget omissions without rerunning a command. Reply formatting never reruns a command, changes saved files or removes audit timing. Audit truncation refers to the original capture limit, not the smaller reply budget. To avoid transferring large logs over SSH, filter them on the host first.
+
+### Reading omitted output without replay
+
+When a reply budget cuts text, look for `outputRefs` on the top-level reply. Call `ssh_output` with a reference's `id` in the same MCP process. Each reference covers one omitted span, never a new SSH request. Pass the returned `nextOffset` as the next `offset` until it is `null`. Example:
+
+```json
+{"id":"<outputRefs[0].id>","offset":0,"limit":4096}
+```
+
+- Each reference identifies a `stream` and, for batch or cluster replies, its zero-based `index` in `results`. Replace the preview ellipsis at `at` with the joined pages (`chars` UTF-16 units). For multiple gaps in a log preview, replace **highest `at` first** so earlier positions stay valid. Do not search for literal ellipses. For an empty preview, use the pages as the entire text. Page offsets start at zero within each gap. Limits are 2–65,536 units, default 4,096; a page can be shorter to avoid splitting a surrogate pair.
+- Only omitted, captured text is kept in memory, for up to five minutes (256 streams or 16 MiB per process, oldest evicted first). IDs are private bearer references: anyone with an ID on a shared server can read that fragment. Set `cacheOutput: false` on sensitive calls. IDs and cached text are not written to the sshctl audit log. A restart clears the cache.
+- Expired or unknown IDs return an error. If a stream has no reference, no more text is available through this tool. It cannot recover text beyond capture limits or lines excluded by log filtering. Never repeat a side-effecting command to get more output.
+
+### Recent logs
+
+Use `ssh_logs` with an alias, a source (`systemd`, `docker` or `file`) and a target (unit, container or regular file). Relative paths use the original login directory. Examples:
+
+```json
+{"alias":"web","source":"systemd","target":"nginx.service"}
+```
+```json
+{"alias":"web","source":"docker","target":"api","level":"error","context":3}
+```
+```json
+{"alias":"web","source":"file","target":"/var/log/app.log","lines":100,"level":"all"}
+```
+
+- `lines`: last 1–2,000 lines or journal entries (default 200). A remote Bash pipeline takes at most the last 192 KiB plus a one-byte overflow check. An incomplete first line is dropped when possible. The usual MCP budget then applies to the filtered text. Requires Bash, `/dev/fd`, `tail` and the relevant CLI and read permissions; no privilege escalation.
+- `level`: `warn` (default, includes errors), `error` or `all`. Matches journal priorities 0–4 (0–3 for errors) or common English and Chinese indicators. This is a heuristic, not proof of service health. Docker includes stderr. `context`: explicitly set 0–10 neighboring entries on each side; when omitted, it adapts to match density (0 at 25% or higher, 1 at 10% or higher, otherwise 2). Overlaps merge; an ellipsis line separates disjoint groups.
+- `dedupe` (default true) folds adjacent repeats **after** selecting context, even for `level: "all"`. Journal entries must have the same priority, identifier and message. File and Docker lines must match exactly except for a leading RFC 3339 timestamp. Each group shows the first entry, total count and last timestamp if different. Use `dedupe: false` (CLI: append `--no-dedupe`) to see individual entries. Paging cannot undo folding.
+- Over budget, `ssh_logs` tries up to 12 complete examples in source order, favoring errors over warnings and newer examples within each severity. It ignores common timestamps, long hex IDs and most numbers when comparing patterns for preview only. It keeps the usual head and tail unless the sample shows more distinct patterns or more error patterns without reducing either count. Gaps can include context. Use [pagination](#reading-omitted-output-without-replay) or `maxOutputChars: 0` for the complete filtered selection.
+- On success, `scanned` counts captured entries, `matched` counts raw hits, `contextUsed` reports the radius in raw entries and `deduplicated` counts repeats removed from the selection before budgeting `stdout`. Compact successes with no matches return empty text and omit `contextUsed` and `deduplicated`. On source failure, diagnostics bypass filtering. Logs are untrusted text and may contain secrets. The same output options, pagination and `timeoutSec` apply as for commands.
+
+### Incremental logs (MCP)
+
+For repeated checks, set `incremental: true` on the first `ssh_logs` call. It returns the recent tail and an opaque `nextCursor`. Pass that value as `cursor` on the next call. Without either option each call still reads the recent tail independently.
+
+```json
+{"alias":"web","source":"systemd","target":"nginx.service","incremental":true}
+```
+```json
+{"alias":"web","source":"systemd","target":"nginx.service","cursor":"<nextCursor>"}
+```
+
+- Keep the latest successful `nextCursor` even when `matched` is zero. The position advances over scanned entries **before** filtering, context, deduplication and previewing. These apply within each page only. Reusing an older cursor intentionally rereads from that point. No new entries means `scanned: 0` and empty text.
+- `hasMore: true` means continue with `cursor` to drain a backlog, oldest new entries first, up to `lines` at a time. In contrast, `outputRefs` page omitted text from the **current** reply using `ssh_output`. Check both independently. An error does not advance the previous cursor.
+- Keep cursors private. They are bound to alias, source and target in one MCP process, not persisted across CLI calls or restarts. Up to 256 positions are retained, expiring after 30 minutes of inactivity or earlier on eviction. Cursor state stores source identifiers and boundary metadata, not log bodies. The audit log omits cursors.
+- systemd verifies a journal cursor. Docker requires ordered, newline-terminated timestamped logs and checks the inclusive `--since` boundary. Files require UTF-8 and GNU `stat`, `dd` and `base64`; only newline-complete records advance the byte offset. File reads check device, inode and up to 64 preceding bytes. Encoding leaves just under 144 KiB for file content per call. The stream capture limit includes boundary records.
+- This is not a lossless log shipper. Retention, rotation, ambiguous timestamps, oversized records or an expired cursor can prevent continuation. If the boundary is lost, start a fresh tail without the old cursor; it may overlap or miss older history. Same-inode rewrites with an unchanged boundary may not be detected.
 
 ### Hosts and commands
 
@@ -276,7 +327,7 @@ Missing metrics can appear as `null`. Check `partial` for missing core metrics, 
 
 ## Execution behavior
 
-**Session reuse.** Within one MCP process, `ssh_exec`, `ssh_cluster`, `ssh_script`, `ssh_batch` and small file operations share a non-PTY `sh -s` session per alias. Concurrent calls share the initial connection and queue on that session. Separate CLI invocations have separate session state. To run several commands in a single CLI session, use `node bin/sshctl.mjs session-open web`.
+**Session reuse.** Within one MCP process, `ssh_exec`, `ssh_cluster`, `ssh_script`, `ssh_batch`, `ssh_logs` and small file operations share a non-PTY `sh -s` session per alias. Concurrent calls share the initial connection and queue on that session. Separate CLI invocations have separate session state. To run several commands in a single CLI session, use `node bin/sshctl.mjs session-open web`.
 
 **Automatic pool.** Up to 16 automatic shells, including those still opening, are retained by default. At capacity the least recently used idle shell is closed. If all are busy, new aliases wait for capacity; this counts toward `queueMs`, not the execution timeout. After 10 minutes idle a shell is closed and its state is lost. Use `ssh_session_open` and the returned ID for persistent state. Explicit sessions (including PTYs), independent SSH/SCP processes and tunnels are outside the pool. When MCP input closes, sshctl finishes accepted requests and closes both automatic and explicit shells.
 
@@ -327,7 +378,7 @@ The client can run commands with the permissions of your remote SSH account and 
 | `snapshots/<alias>.jsonl` | Timestamped probe results, including hostnames and container names. |
 | `tunnels.json` | Detached tunnel IDs, endpoints, process IDs, and start times. |
 
-Audit writes are best effort. A write failure emits a warning on stderr and the operation continues. Each script or batch produces one audit entry. Script bodies, batch command text, stdin, file content and output stay out of that log. Script and batch source travel through the SSH input pipe. Remote diagnostics and command output can still disclose input to the calling client.
+Audit writes are best effort. A write failure emits a warning on stderr and the operation continues. Each script, batch or log query produces one audit entry. Script bodies, batch command text, log targets, stdin, file content and output stay out of that log. Script and batch source travel through the SSH input pipe. Remote diagnostics and command output can still disclose input to the calling client.
 
 ## Troubleshooting
 

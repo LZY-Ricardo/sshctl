@@ -112,9 +112,9 @@ const { callTool, toolDefinitions } = await import('../src/tools.mjs');
 
 // ssh_exec description mentions the session reuse
 assert.match(toolDefinitions.find((t) => t.name === 'ssh_exec').description, /Reuses an open ssh session.*via:'session'/);
-assert.equal(toolDefinitions.length, 24);
+assert.equal(toolDefinitions.length, 26);
 
-for (const name of ['ssh_session_open', 'ssh_session_exec', 'ssh_session_list', 'ssh_session_close', 'ssh_session_input']) {
+for (const name of ['ssh_session_open', 'ssh_session_exec', 'ssh_session_list', 'ssh_session_close', 'ssh_session_input', 'ssh_logs', 'ssh_output']) {
   assert.ok(toolDefinitions.some((t) => t.name === name), `${name} is defined`);
 }
 await assert.rejects(callTool('ssh_session_open', { alias: 'ghost' }), /unknown alias: ghost/);
@@ -153,6 +153,13 @@ await assert.rejects(callTool('ssh_session_input', { id: 1, data: 'x' }), /id mu
 // execOnHost auto-open: with ssh unavailable (empty PATH), openSession fails, so it falls back to runSsh;
 // the result still has the ssh_exec shape (no via) and adds exitCodeName.
 const { spawnSync } = await import('node:child_process');
+const manifest = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const handshake = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', manifest.bin.sshctl), 'mcp'], {
+  env: { ...process.env, SSHCTL_COLLECT_SEC: '' },
+  input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }) + '\n', encoding: 'utf8', timeout: 5000,
+});
+assert.equal(handshake.status, 0, handshake.stderr);
+assert.deepEqual(JSON.parse(handshake.stdout).result.serverInfo, { name: 'sshctl', version: manifest.version });
 const { pathToFileURL } = await import('node:url');
 const toolsUrl = pathToFileURL(path.join(import.meta.dirname, '..', 'src', 'tools.mjs')).href;
 const childConfig = configFile.replace(/\\/g, '/');

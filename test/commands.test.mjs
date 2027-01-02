@@ -337,12 +337,13 @@ try {
 
   await test('command output options reject invalid values before opening SSH', async () => {
     const before = launches.length;
-    for (const name of ['exec', 'script', 'batch', 'cluster', 'session_exec']) {
+    for (const name of ['exec', 'script', 'batch', 'cluster', 'session_exec', 'logs']) {
       const { properties } = toolDefinitions.find((tool) => tool.name === 'ssh_' + name).inputSchema;
       assert.equal(properties.compact.type, 'boolean');
       assert.equal(properties.maxOutputChars.minimum, 0);
       assert.equal(properties.maxOutputChars.default, 4096);
       await assert.rejects(call(name, { compact: 'false' }), /compact/);
+      await assert.rejects(call(name, { cacheOutput: 'false' }), /cacheOutput/);
       for (const maxOutputChars of [null, -1, false, 2.5, '0', '5', Infinity, Number.MAX_SAFE_INTEGER + 1]) {
         await assert.rejects(call(name, { maxOutputChars }), /maxOutputChars/);
       }
@@ -387,7 +388,9 @@ try {
     assert.equal(audit.fullSaved, true);
     assert.ok(audit.totalMs >= audit.durationMs);
     const unicode = await call('script', { script: 'printf 😀abc😀', compact: true, maxOutputChars: 4 });
-    assert.deepEqual(unicode, { stdout: '😀…', exitCode: 0, truncated: true });
+    const { outputRefs, ...preview } = unicode;
+    assert.deepEqual(preview, { stdout: '😀…', exitCode: 0, truncated: true });
+    assert.equal((await callTool('ssh_output', { id: outputRefs[0].id })).text, 'abc😀');
     const session = (await call('session_list')).sessions[0];
     const limited = await call('session_exec', { id: session.id, command: 'echo testing', compact: true, maxOutputChars: 3 });
     assert.equal(limited.id, session.id);
@@ -401,6 +404,457 @@ try {
     assert.ok(lost.totalMs >= lost.durationMs);
   });
 
+  await test('log sources, targets, ranges and options are validated before dispatch', async () => {
+    const before = launches.length;
+    const sent = frames;
+    for (const options of [
+      { source: 'unknown' }, { source: 'docker', target: '--help' }, { target: 'x;echo wrong' }, { target: '*' },
+      { source: 'file', target: 'bad\0path' }, { lines: 0 }, { lines: 2001 }, { context: -1 }, { context: 11 },
+      { level: 'invalid' }, { lines: '1' }, { context: null }, { timeoutSec: 0 }, { command: 'echo wrong' },
+      { dedupe: 'false' }, { dedupe: null }, { dedupe: 0 },
+      { incremental: 1 }, { cursor: null }, { cursor: '' }, { cursor: 'unknown' },
+    ]) {
+      await assert.rejects(call('logs', { source: 'systemd', target: 'demo.service', ...options }), /log|path|timeoutSec|unsupported/);
+    }
+    assert.equal(launches.length, before);
+    assert.equal(frames, sent);
+  });
+
+  await test('file logs merge overlapping windows, bound input and page without rereading', local, async () => {
+    await closeAll();
+    const target = "app's $(echo wrong).log";
+    const file = path.join(sandbox, target);
+    const logs = (options) => call('logs', { source: 'file', target, compact: true, ...options });
+    fs.writeFileSync(file, 'skip\nbefore\nWARN first\nmiddle\nERROR failed\nafter\nskip\ncontext\n异常结束\n');
+    await call('exec', { command: 'cd /' });
+    const first = await logs({ context: 1, compact: false });
+    assert.equal(first.connectionReused, true);
+    assert.equal(first.scanned, 9);
+    assert.equal(first.matched, 3);
+    assert.equal(first.stdout, 'before\nWARN first\nmiddle\nERROR failed\nafter\n…\ncontext\n异常结束');
+    assert.equal((await logs({ level: 'error', context: 0 })).stdout, 'ERROR failed\n…\n异常结束');
+    assert.equal((await logs({ lines: 2, level: 'all' })).stdout, 'context\n异常结束');
+    const limited = await logs({ context: 1, maxOutputChars: 9 });
+    fs.writeFileSync(file, 'nothing here');
+    const page = await callTool('ssh_output', { id: limited.outputRefs[0].id });
+    assert.equal(limited.stdout.replace('…', page.text), first.stdout);
+    const quiet = await logs();
+    assert.deepEqual(quiet, { exitCode: 0, matched: 0, scanned: 1, stdout: '' });
+    const diagnostics = await logs({ compact: false });
+    assert.equal(diagnostics.contextUsed, 2);
+    assert.equal(diagnostics.deduplicated, 0);
+    fs.writeFileSync(file, 'x'.repeat(220000) + '\nERROR recent\n');
+    const recent = await logs();
+    assert.equal(recent.truncated, true);
+    assert.equal(recent.stdout, 'ERROR recent');
+    assert.equal(recent.outputRefs, undefined);
+    fs.writeFileSync(file, 'x'.repeat(220000) + ' end');
+    const single = await logs({ level: 'all' });
+    assert.equal(single.truncated, true);
+    assert.equal(single.stdout.length, 192 * 1024);
+    assert.ok(single.stdout.endsWith(' end'));
+    const missing = await logs({ target: 'absent.log' });
+    assert.notEqual(missing.exitCode, 0);
+    assert.match(missing.stdout, /regular log file/);
+    assert.ok(missing.totalMs >= missing.durationMs);
+    const audit = fs.readFileSync(path.join(sandbox, 'audit.jsonl'), 'utf8');
+    assert.ok(audit.includes('ssh_logs') && !audit.includes(target) && !audit.includes('异常结束'));
+    await closeAll();
+  });
+
+  await test('incremental file logs checkpoint complete bytes before filtering and page without skipping', local, async () => {
+    await closeAll();
+    const target = "cursor's log";
+    const file = path.join(sandbox, target);
+    const logs = (options) => call('logs', { source: 'file', target, compact: true, ...options });
+    fs.writeFileSync(file, 'old\nWARN start\nquiet\nERROR 未');
+    const first = await logs({ incremental: true, lines: 2, context: 0 });
+    assert.equal(first.scanned, 2);
+    assert.equal(first.stdout, 'WARN start');
+    assert.ok(first.nextCursor);
+    const cursor = first.nextCursor;
+    const before = frames;
+    for (const options of [{ alias: 'bravo' }, { target: 'other' }, { source: 'docker', target: 'demo' }, { incremental: false }]) {
+      await assert.rejects(logs({ cursor, ...options }), /cursor/i);
+    }
+    assert.equal(frames, before);
+    const idle = await logs({ cursor });
+    assert.equal(idle.nextCursor, cursor);
+    assert.equal(idle.scanned, 0);
+    fs.appendFileSync(file, '完成😀\r\nnormal\nWARN last\n');
+    const next = await logs({ cursor, lines: 1, maxOutputChars: 5 });
+    assert.equal(next.hasMore, true);
+    assert.notEqual(next.nextCursor, cursor);
+    const page = await callTool('ssh_output', { id: next.outputRefs[0].id });
+    assert.equal(next.stdout.replace('…', page.text), 'ERROR 未完成😀');
+    const quiet = await logs({ cursor: next.nextCursor, lines: 1 });
+    assert.equal(quiet.matched, 0);
+    assert.equal(quiet.scanned, 1);
+    assert.equal(quiet.hasMore, true);
+    const last = await logs({ cursor: quiet.nextCursor });
+    assert.equal(last.stdout, 'WARN last');
+    assert.ok(!last.hasMore);
+    assert.equal((await logs({ cursor, level: 'all' })).stdout, 'ERROR 未完成😀\nnormal\nWARN last');
+    assert.equal((await logs({ cursor: last.nextCursor })).scanned, 0);
+    fs.writeFileSync(file, 'replacement'.repeat(20) + '\n');
+    await assert.rejects(logs({ cursor: last.nextCursor }), /cursor/i);
+    fs.renameSync(file, file + '.old');
+    const missing = await logs({ cursor });
+    assert.notEqual(missing.exitCode, 0);
+    assert.equal(missing.nextCursor, undefined);
+    fs.writeFileSync(file, 'new\n');
+    await assert.rejects(logs({ cursor }), /cursor/i);
+    assert.equal(fs.readFileSync(path.join(sandbox, 'audit.jsonl'), 'utf8').includes(cursor), false);
+    await closeAll();
+  });
+
+  await test('incremental tails distinguish a complete line at the capture boundary from a fragment', local, async () => {
+    const target = 'aligned.log';
+    const file = path.join(sandbox, target);
+    const bytes = (192 * 1024 - 128) / 4 * 3 - 64;
+    const tail = 'WARN boundary\n' + 'ok'.padEnd(bytes - 15, '.') + '\n';
+    assert.equal(Buffer.byteLength(tail), bytes);
+    const logs = () => call('logs', { source: 'file', target, lines: 2, incremental: true, context: 0 });
+    fs.writeFileSync(file, 'earlier\n' + tail);
+    const aligned = await logs();
+    assert.equal(aligned.stdout, 'WARN boundary');
+    assert.equal(aligned.scanned, 2);
+    assert.equal(aligned.truncated, false);
+    fs.writeFileSync(file, 'earlier ' + tail);
+    const partial = await logs();
+    assert.equal(partial.stdout, '');
+    assert.equal(partial.scanned, 1);
+    assert.equal(partial.truncated, true);
+    await closeAll();
+  });
+
+  await test('empty file cursors survive split UTF-8 and bounded reads, expire before SSH', local, async () => {
+    const target = 'empty.log';
+    const file = path.join(sandbox, target);
+    const logs = (cursor) => call('logs', { source: 'file', target, incremental: true, cursor, level: 'all' });
+    fs.writeFileSync(file, '');
+    const first = await logs();
+    assert.equal(first.scanned, 0);
+    const bytes = Buffer.from('😀\n');
+    fs.appendFileSync(file, bytes.subarray(0, 2));
+    assert.equal((await logs(first.nextCursor)).scanned, 0);
+    fs.appendFileSync(file, bytes.subarray(2));
+    const unicode = await logs(first.nextCursor);
+    assert.equal(unicode.stdout, '😀');
+    fs.appendFileSync(file, Buffer.from([255, 10]));
+    await assert.rejects(logs(unicode.nextCursor), /utf-8/i);
+    fs.truncateSync(file, bytes.length);
+    const rows = ['前'.repeat(36000), '后'.repeat(36000)];
+    fs.appendFileSync(file, rows.join('\n') + '\n');
+    const part = await logs(unicode.nextCursor);
+    assert.equal(part.hasMore, true);
+    assert.equal(part.stdout === rows[0], true);
+    const last = await logs(part.nextCursor);
+    assert.equal(last.stdout === rows[1], true);
+    assert.ok(!last.hasMore);
+    fs.appendFileSync(file, 'x'.repeat(200000) + '\n');
+    await assert.rejects(logs(last.nextCursor), /capture limit/);
+    const now = Date.now;
+    const sent = frames;
+    try {
+      Date.now = () => now() + 1800001;
+      await assert.rejects(logs(first.nextCursor), /expired/);
+      assert.equal(frames, sent);
+    } finally {
+      Date.now = now;
+      await closeAll();
+    }
+  });
+
+  await test('journal and Docker cursors validate the boundary and drain same-time events in order', local, async () => {
+    await closeAll();
+    const mock = path.join(sandbox, 'cursor-bin');
+    fs.mkdirSync(mock);
+    const stamp = '2027-01-02T00:00:00.000000001Z';
+    fs.writeFileSync(path.join(mock, 'docker'), [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  "logs --timestamps --tail 2 -- worker") tail -n 2 docker.rows ;;',
+      '  "logs --timestamps --since ' + stamp + ' -- worker") cat docker.rows >&2 ;;',
+      '  *) exit 12 ;;',
+      'esac',
+    ].join('\n'), { mode: 0o700 });
+    fs.writeFileSync(path.join(mock, 'journalctl'), [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  *"-n 1 -u "*worker) tail -n 1 systemd.rows ;;',
+      '  *"-n 3 -u worker") tail -n 3 systemd.rows ;;',
+      '  *"-n 3 -u worker --cursor=one") head -n 3 systemd.rows ;;',
+      '  *"-n 3 -u worker --cursor=two") sed -n "2,4p" systemd.rows ;;',
+      '  *"-n 3 -u worker --cursor=three") sed -n "3,5p" systemd.rows ;;',
+      '  *) exit 12 ;;',
+      'esac',
+    ].join('\n'), { mode: 0o700 });
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = mock + path.delimiter + originalPath;
+      for (const source of ['systemd', 'docker']) {
+        const file = path.join(sandbox, source + '.rows');
+        const row = (name) => source === 'docker' ? stamp + ' WARN ' + name + '\n' :
+          JSON.stringify({ __CURSOR: name, PRIORITY: '4', MESSAGE: 'WARN ' + name }) + '\n';
+        const logs = (cursor) => call('logs', { source, target: 'worker', lines: 1, incremental: true, cursor });
+        fs.writeFileSync(file, '');
+        const empty = await logs();
+        assert.equal(empty.scanned, 0);
+        assert.ok(empty.nextCursor);
+        fs.writeFileSync(file, row('one') + row('two') + row('three'));
+        await assert.rejects(logs(empty.nextCursor), /cursor boundary/);
+        fs.writeFileSync(file, row('one'));
+        const first = await logs(empty.nextCursor);
+        assert.equal(first.stdout, 'WARN one');
+        assert.equal(first.matched, 1);
+        fs.appendFileSync(file, row('two') + row('three'));
+        const second = await logs(first.nextCursor);
+        assert.equal(second.stdout, 'WARN two');
+        assert.equal(second.hasMore, true);
+        const third = await logs(second.nextCursor);
+        assert.equal(third.stdout, 'WARN three');
+        assert.ok(!third.hasMore);
+        const idle = await logs(third.nextCursor);
+        assert.equal(idle.scanned, 0);
+        assert.equal(idle.nextCursor, third.nextCursor);
+        fs.writeFileSync(file, row('replacement'));
+        await assert.rejects(logs(first.nextCursor), /cursor boundary/);
+        fs.writeFileSync(file, 'private malformed data\n');
+        await assert.rejects(logs(), (error) => !error.message.includes('private') && /journal|Docker/.test(error.message));
+      }
+    } finally {
+      process.env.PATH = originalPath;
+      await closeAll();
+    }
+  });
+
+  await test('log duplicates retain counts and explicit context overrides density adaptation', local, async () => {
+    await closeAll();
+    const target = 'adaptive.log';
+    fs.writeFileSync(path.join(sandbox, target), [
+      'before',
+      '2026-01-01T00:00:00Z WARN pool full',
+      '2026-01-01T00:00:01Z WARN pool full',
+      'between',
+      'ERROR request failed',
+      'after',
+    ].join('\n'));
+    const adaptive = await call('logs', { source: 'file', target });
+    assert.equal(adaptive.scanned, 6);
+    assert.equal(adaptive.matched, 3);
+    assert.equal(adaptive.deduplicated, 1);
+    assert.equal(adaptive.contextUsed, 0);
+    assert.equal(adaptive.stdout, '2026-01-01T00:00:00Z WARN pool full [2 identical entries; last at 2026-01-01T00:00:01Z]\n…\nERROR request failed');
+    const explicit = await call('logs', { source: 'file', target, context: 1 });
+    assert.equal(explicit.contextUsed, 1);
+    assert.equal(explicit.stdout, 'before\n2026-01-01T00:00:00Z WARN pool full [2 identical entries; last at 2026-01-01T00:00:01Z]\nbetween\nERROR request failed\nafter');
+    await closeAll();
+  });
+
+  await test('context uses raw positions and counts only visible repeats before paging', local, async () => {
+    const target = 'boundaries.log';
+    const file = path.join(sandbox, target);
+    const logs = (options) => call('logs', { source: 'file', target, ...options });
+    for (const [lines, radius] of [[11, 2], [10, 1], [5, 1], [4, 0]]) {
+      fs.writeFileSync(file, 'ok\n'.repeat(lines - 1) + 'WARN retry\n');
+      const reply = await logs();
+      assert.equal(reply.contextUsed, radius);
+      assert.equal(reply.deduplicated, Math.max(0, radius - 1));
+      assert.equal(reply.stdout, ['WARN retry', 'ok\nWARN retry', 'ok [2 identical entries]\nWARN retry'][radius]);
+    }
+    const raw = 'ok\nok\nWARN retry\nWARN retry\nok\nok\nWARN retry';
+    fs.writeFileSync(file, raw);
+    const ungrouped = await logs({ context: 10, dedupe: false });
+    assert.equal(ungrouped.stdout, raw);
+    assert.equal(ungrouped.deduplicated, 0);
+    const preview = await logs({ context: 0, maxOutputChars: 5 });
+    assert.equal(preview.matched, 3);
+    assert.equal(preview.deduplicated, 1);
+    const page = await callTool('ssh_output', { id: preview.outputRefs[0].id });
+    assert.equal(preview.stdout.replace('…', page.text), 'WARN retry [2 identical entries]\n…\nWARN retry');
+    const distinct = '2026-01-01T00:00:00Z WARN 1\nWARN 1\nWARN 2\nWARN 1';
+    fs.writeFileSync(file, distinct);
+    assert.equal((await logs()).stdout, distinct);
+    await closeAll();
+  });
+
+  await test('log budgets sample distinct failures in order and page every gap without replay', local, async () => {
+    const target = 'samples.log';
+    const file = path.join(sandbox, target);
+    const logs = (options) => call('logs', { source: 'file', target, compact: true, ...options });
+    const noise = Array.from({ length: 45 }, (_, index) => 'WARN retry request=' + index + ' 😀').join('\n');
+    const events = [noise, 'ERROR disk full', noise, '数据库超时', noise, 'ERROR upstream offline', noise];
+    const raw = events.join('\n');
+    fs.writeFileSync(file, raw);
+    const full = await logs({ maxOutputChars: 0 });
+    assert.equal(full.stdout, raw);
+    assert.equal(full.outputRefs, undefined);
+    const preview = await logs({ maxOutputChars: 160 });
+    assert.equal(preview.truncated, true);
+    assert.ok(!('previewGaps' in preview));
+    assert.equal(preview.matched, full.matched);
+    assert.ok(preview.stdout.length <= 160);
+    assert.match(preview.stdout, /ERROR disk full.*数据库超时.*ERROR upstream offline.*WARN retry request=44/s);
+    assert.equal(Buffer.from(preview.stdout).toString(), preview.stdout);
+    const uncached = await logs({ maxOutputChars: 160, cacheOutput: false });
+    assert.equal(uncached.stdout, preview.stdout);
+    assert.equal(uncached.outputRefs, undefined);
+    fs.writeFileSync(file, 'changed');
+    const sent = frames;
+    let restored = preview.stdout;
+    assert.ok(preview.outputRefs.length > 1);
+    for (const { id, at, chars } of [...preview.outputRefs].reverse()) {
+      assert.equal(restored[at], '…');
+      const page = await callTool('ssh_output', { id });
+      assert.equal(page.text.length, chars);
+      restored = restored.slice(0, at) + page.text + restored.slice(at + 1);
+    }
+    assert.equal(restored, raw);
+    assert.equal(frames, sent);
+    await closeAll();
+  });
+
+  await test('log previews preserve the head and tail when sampling cannot improve coverage', local, async () => {
+    const target = 'fallback.log';
+    const logs = (maxOutputChars) => call('logs', { source: 'file', target, level: 'all', maxOutputChars });
+    const raw = 'WARN first\n' + '😀'.repeat(80) + '\nERROR last';
+    fs.writeFileSync(path.join(sandbox, target), raw);
+    for (const budget of [1, 2, 3, 25, 31, raw.length - 1]) {
+      const reply = await logs(budget);
+      assert.ok(reply.stdout.length <= budget);
+      assert.equal(Buffer.from(reply.stdout).toString(), reply.stdout);
+      assert.equal(reply.outputRefs.length, 1);
+      const [{ id, at }] = reply.outputRefs;
+      const page = await callTool('ssh_output', { id });
+      assert.equal(reply.stdout.slice(0, at) + page.text + reply.stdout.slice(at + 1), raw);
+      if (budget >= 25) assert.match(reply.stdout, /^WARN first.*ERROR last$/s);
+    }
+    assert.equal((await logs(raw.length)).stdout, raw);
+    await closeAll();
+  });
+
+  await test('journal priority and Docker stderr are handled without masking source failures', local, async () => {
+    await closeAll();
+    const mock = path.join(sandbox, 'log-bin');
+    fs.mkdirSync(mock);
+    fs.writeFileSync(path.join(mock, 'journalctl'), [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  *"-n 6 -u app@1.service") ;;',
+      '  *"-n 2 -u binary.service")',
+      '    echo \'{"PRIORITY":"3","MESSAGE":[255,0]}\'',
+      '    echo \'{"PRIORITY":"4","MESSAGE":null}\'',
+      '    exit 0 ;;',
+      '  *) exit 12 ;;',
+      'esac',
+      'echo \'{"PRIORITY":"6","MESSAGE":"started"}\'',
+      'echo \'{"PRIORITY":"4","MESSAGE":"low space","SYSLOG_IDENTIFIER":"app","__REALTIME_TIMESTAMP":"1000000"}\'',
+      'echo \'{"PRIORITY":"4","MESSAGE":"low space","SYSLOG_IDENTIFIER":"app","__REALTIME_TIMESTAMP":"2000000"}\'',
+      'echo \'{"PRIORITY":"3","MESSAGE":"disk full","SYSLOG_IDENTIFIER":"app","__REALTIME_TIMESTAMP":"3000000"}\'',
+      'echo \'{"PRIORITY":"4","MESSAGE":"disk full","SYSLOG_IDENTIFIER":"app"}\'',
+      'echo \'{"PRIORITY":"4","MESSAGE":"disk full","SYSLOG_IDENTIFIER":"other"}\'',
+    ].join('\n') + '\n', { mode: 0o700 });
+    fs.writeFileSync(path.join(mock, 'docker'), [
+      '#!/bin/sh',
+      'if [ "$*" != "logs --tail 200 -- worker-1" ]; then echo unavailable >&2; exit 9; fi',
+      'echo ready; echo "warning busy" >&2; echo end',
+    ].join('\n') + '\n', { mode: 0o700 });
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = mock + path.delimiter + originalPath;
+      const unit = { source: 'systemd', target: 'app@1.service', lines: 6, context: 0 };
+      const journal = await call('logs', unit);
+      assert.equal(journal.stdout, [
+        '1970-01-01T00:00:01.000Z app: low space [2 identical entries; last at 1970-01-01T00:00:02.000Z]',
+        '1970-01-01T00:00:03.000Z app: disk full', 'app: disk full', 'other: disk full',
+      ].join('\n'));
+      assert.equal(journal.matched, 5);
+      assert.equal(journal.deduplicated, 1);
+      assert.equal((await call('logs', { ...unit, level: 'error' })).matched, 1);
+      const sampled = await call('logs', { ...unit, maxOutputChars: 48 });
+      assert.equal(sampled.stdout, '…\n1970-01-01T00:00:03.000Z app: disk full\n…');
+      assert.equal(sampled.matched, journal.matched);
+      assert.equal(sampled.deduplicated, journal.deduplicated);
+      const binary = { ...unit, lines: 2, target: 'binary.service' };
+      assert.equal((await call('logs', binary)).matched, 2);
+      assert.equal((await call('logs', { ...binary, level: 'error' })).matched, 1);
+      const docker = await call('logs', { source: 'docker', target: 'worker-1', context: 2 });
+      assert.equal(docker.stdout, 'ready\nwarning busy\nend');
+      assert.equal(docker.matched, 1);
+      const failure = await call('logs', { source: 'docker', target: 'missing', compact: true });
+      assert.equal(failure.exitCode, 9);
+      assert.equal(failure.stdout.trim(), 'unavailable');
+      assert.equal(failure.matched, undefined);
+    } finally {
+      process.env.PATH = originalPath;
+      await closeAll();
+    }
+  });
+
+  await test('output pages restore only the missing middle without a second dispatch or audit leak', local, async () => {
+    const source = 'ABa😀b😀cYZ';
+    const reply = await call('script', { script: 'echo once >> paged; printf ' + source, compact: true, maxOutputChars: 5 });
+    assert.equal(reply.stdout, 'AB…YZ');
+    const [{ id, stream, at, chars }] = reply.outputRefs;
+    assert.equal(stream, 'stdout');
+    assert.equal(chars, source.length - 4);
+    const sent = frames;
+    let offset = 0;
+    let middle = '';
+    do {
+      const page = await callTool('ssh_output', { id, offset, limit: 2 });
+      assert.ok(page.text.length > 0 && page.text.length <= 2);
+      assert.equal(Buffer.from(page.text).toString(), page.text);
+      middle += page.text;
+      offset = page.nextOffset;
+    } while (offset !== null);
+    assert.equal(reply.stdout.slice(0, at) + middle + reply.stdout.slice(at + 1), source);
+    assert.deepEqual(await callTool('ssh_output', { id, offset: chars }), { text: '', nextOffset: null });
+    for (const bad of [{ offset: 2 }, { offset: -1 }, { offset: chars + 1 }, { limit: 1 }, { limit: 65537 }]) {
+      await assert.rejects(callTool('ssh_output', { id, ...bad }), /offset|limit/);
+    }
+    assert.equal(frames, sent);
+    assert.equal(fs.readFileSync(path.join(sandbox, 'paged'), 'utf8'), 'once\n');
+    const audit = fs.readFileSync(path.join(sandbox, 'audit.jsonl'), 'utf8');
+    assert.ok(!audit.includes(id) && !audit.includes(source));
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 300001;
+      await assert.rejects(callTool('ssh_output', { id }), /expired/);
+    } finally {
+      Date.now = now;
+    }
+    await assert.rejects(callTool('ssh_output', { id }), /unavailable/);
+    const privateReply = await call('script', { script: 'echo private', maxOutputChars: 1, cacheOutput: false });
+    assert.equal(privateReply.truncated, true);
+    assert.equal(privateReply.outputRefs, undefined);
+  });
+
+  await test('output references identify omitted batch rows and independent streams', local, async () => {
+    const batch = await call('batch', { commands: ['printf first', 'printf second; exit 7'], maxOutputChars: 1 });
+    assert.equal(batch.exitCode, 7);
+    assert.deepEqual(batch.outputRefs.map((ref) => ref.index), [0, 1]);
+    assert.equal(batch.results[1].stdout, '');
+    const saved = await call('exec', { command: 'printf main; printf warn >&2', stdin: '', maxOutputChars: 2 });
+    const refs = [...batch.outputRefs, ...saved.outputRefs];
+    const pages = await Promise.all(refs.map(({ id }) => callTool('ssh_output', { id })));
+    assert.deepEqual(refs.map((ref) => ref.stream), ['stdout', 'stdout', 'stderr', 'stdout']);
+    assert.deepEqual(pages.map((page) => page.text), ['first', 'second', 'warn', 'main']);
+  });
+
+  await test('output cache evicts oldest references without invalidating new pages', async () => {
+    const { formatOutput } = await import('../src/output.mjs');
+    const cache = (stdout) => formatOutput({ stdout }, { maxOutputChars: 1 }).outputRefs[0].id;
+    const first = cache('old');
+    const ids = Array.from({ length: 256 }, () => cache('new'));
+    await assert.rejects(callTool('ssh_output', { id: first }), /unavailable/);
+    assert.equal((await callTool('ssh_output', { id: ids[0] })).text, 'new');
+    const large = Array.from({ length: 42 }, () => cache('a'.repeat(204800)));
+    await assert.rejects(callTool('ssh_output', { id: large[0] }), /unavailable/);
+    assert.equal((await callTool('ssh_output', { id: large.at(-1), offset: 204798 })).text, 'aa');
+  });
+
   await test('32 large outputs share one reply budget and preserve failure diagnostics', local, async () => {
     const commands = Array.from({ length: 32 }, (_, index) => 'printf start-' + index + '; printf %0262144d 0; exit ' + (index === 15 ? 7 : 0));
     const reply = await call('batch', { commands, stopOnError: false, compact: true, maxOutputChars: 4096 });
@@ -408,6 +862,8 @@ try {
     assert.equal(reply.truncated, true);
     assert.ok(reply.totalMs >= reply.durationMs);
     assert.equal(reply.results.length, 32);
+    assert.equal(reply.outputRefs.length, 32);
+    assert.equal((await callTool('ssh_output', { id: reply.outputRefs[0].id })).text.length, 4096);
     for (const [index, row] of reply.results.entries()) {
       assert.equal(row.index, index);
       assert.equal(row.exitCode, index === 15 ? 7 : 0);
@@ -521,6 +977,8 @@ try {
       { name: 'ssh_batch', commands: [command, command] },
     ]);
     assert.equal(limited.stdout.length, 4096);
+    assert.equal(limited.outputRefs[0].chars, unlimited.stdout.length - 4095);
+    assert.equal(unlimited.outputRefs, undefined);
     assert.equal(limited.truncated, true);
     assert.ok(limited.totalMs >= limited.durationMs);
     assert.equal(larger.stdout.length, 5000);
