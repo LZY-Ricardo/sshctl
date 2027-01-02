@@ -17,7 +17,7 @@ async function handle(request) {
     const asked = params?.protocolVersion;
     ok(id, {
       protocolVersion: SUPPORTED_VERSIONS.includes(asked) ? asked : SUPPORTED_VERSIONS[0],
-      serverInfo: { name: 'sshctl', version: '0.6.3' },
+      serverInfo: { name: 'sshctl', version: '0.7.0' },
       capabilities: { tools: {} },
     });
   } else if (method === 'tools/list') {
