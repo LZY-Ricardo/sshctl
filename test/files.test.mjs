@@ -37,9 +37,12 @@ assert.equal(readCommand("/tmp/it's file", 1, 200), "awk 'NR>=1 && NR<=200 { pri
 assert.equal(readCommand('/etc/hostname', 5, 10), "awk 'NR>=5 && NR<=14 { printf \"%6d\\t%s\\n\", NR, $0 }' '/etc/hostname' && wc -l < '/etc/hostname'");
 
 // writeCommand: base64 of utf8 content, tmp under remote $$ pid, then mv
-assert.equal(writeCommand('/tmp/a', 'hi'), "echo aGk= | base64 -d > '/tmp/a.sshctl.tmp.$$' && mv '/tmp/a.sshctl.tmp.$$' '/tmp/a'");
-assert.equal(writeCommand("/tmp/a b", ''), "echo  | base64 -d > '/tmp/a b.sshctl.tmp.$$' && mv '/tmp/a b.sshctl.tmp.$$' '/tmp/a b'");
-assert.equal(Buffer.from(writeCommand('/x', 'héllo').split(' ')[1], 'base64').toString('utf8'), 'héllo');
+const sampleWrite = writeCommand('/tmp/a', 'hi');
+assert.ok(sampleWrite.includes("tmp='/tmp/a'.sshctl.tmp.$$"));
+assert.ok(sampleWrite.includes("printf %s 'aGk=' | base64 -d"));
+assert.ok(sampleWrite.includes(`mv "$tmp" '/tmp/a'`));
+assert.ok(writeCommand('/tmp/a b', '').includes("printf %s '' | base64 -d"));
+assert.ok(writeCommand('/x', 'héllo').includes(Buffer.from('héllo').toString('base64')));
 assert.throws(() => writeCommand('/tmp/a', 42), /content must be a string/);
 assert.throws(() => writeCommand('/tmp/a', 'x'.repeat(1024 * 1024 + 1)), /at most 1048576/);
 assert.ok(writeCommand('/tmp/a', 'x'.repeat(1024 * 1024)).length > 1024 * 1024);

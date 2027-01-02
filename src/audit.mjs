@@ -6,6 +6,7 @@ import { resolveAlias } from './config.mjs';
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
 const MAX_COMMAND_CHARS = 500;
+const timingKeys = ['via', 'connectionReused', 'connectMs', 'queueMs', 'totalMs', 'outcomeUnknown', 'timedOut', 'truncated'];
 
 export function dataDir() {
   return process.env.SSHCTL_DATA_DIR || path.join(os.homedir(), '.sshctl');
@@ -19,6 +20,9 @@ export function auditFile() {
 export function auditLog(entry) {
   const command = typeof entry.command === 'string' ? entry.command.slice(0, MAX_COMMAND_CHARS) : undefined;
   const record = { ts: new Date().toISOString(), tool: entry.tool, alias: entry.alias, ok: entry.ok, exitCode: entry.exitCode, durationMs: entry.durationMs };
+  for (const key of timingKeys) {
+    if (entry[key] !== undefined) record[key] = entry[key];
+  }
   if (command !== undefined) record.command = command;
   if (entry.localPath !== undefined) record.localPath = entry.localPath;
   if (entry.remotePath !== undefined) record.remotePath = entry.remotePath;
@@ -33,6 +37,7 @@ export function auditLog(entry) {
 
 /** Runs `fn` and writes one audit line for its result; a throw is audited (ok:false, exitCode:null) and rethrown. */
 export async function withAudit({ tool, alias, extra = {}, ok = (result) => result.exitCode === 0 && !result.timedOut }, fn) {
+  const startedAt = Date.now();
   let result;
   try {
     result = await fn();
@@ -40,7 +45,9 @@ export async function withAudit({ tool, alias, extra = {}, ok = (result) => resu
     auditLog({ tool, alias, ok: false, exitCode: null, durationMs: 0, ...extra });
     throw err;
   }
-  auditLog({ tool, alias, ok: ok(result), exitCode: result.exitCode ?? null, durationMs: result.durationMs ?? 0, ...extra });
+  if (result.totalMs !== undefined) result = { ...result, totalMs: Date.now() - startedAt };
+  const timing = Object.fromEntries(timingKeys.map((key) => [key, result[key]]));
+  auditLog({ tool, alias, ok: ok(result), exitCode: result.exitCode ?? null, durationMs: result.durationMs ?? 0, ...timing, ...extra });
   return result;
 }
 

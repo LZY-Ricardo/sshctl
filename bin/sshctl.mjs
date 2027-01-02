@@ -7,7 +7,7 @@ import { startMcpServer } from '../src/mcp.mjs';
 import { callTool } from '../src/tools.mjs';
 
 const [cmd, ...rest] = process.argv.slice(2);
-const usage = 'usage: sshctl list | exec <alias> <command> | upload <alias> <localPath> <remotePath> | download <alias> <remotePath> <localPath> | read <alias> <path> [offset] [limit] | write <alias> <path> <contentFile|-> | cron-list <alias> | cron-add <alias> <schedule> <command> | cron-remove <alias> <line> | probe <alias> | cluster <alias,alias,...> <command> | tunnel <alias> <remoteHost> <remotePort> [localPort] | tunnel-close <id> | snapshot <alias> [limit] | snapshot-all | audit [alias] [limit] | session-open <alias> [pty] | collect [intervalSec] | collect --once | mcp';
+const usage = 'usage: sshctl list | exec <alias> <command> | script <alias> <file|-> | batch <alias> <jsonFile|-> [--continue] | upload <alias> <localPath> <remotePath> | download <alias> <remotePath> <localPath> | read <alias> <path> [offset] [limit] | write <alias> <path> <contentFile|-> | cron-list <alias> | cron-add <alias> <schedule> <command> | cron-remove <alias> <line> | probe <alias> | cluster <alias,alias,...> <command> | tunnel <alias> <remoteHost> <remotePort> [localPort] | tunnel-close <id> | snapshot <alias> [limit] | snapshot-all | audit [alias] [limit] | session-open <alias> [pty] | collect [intervalSec] | collect --once | mcp';
 
 function parseRead(rest) {
   if (rest.length < 2 || rest.length > 4) throw new Error('read needs <alias> <path> [offset] [limit]');
@@ -19,22 +19,40 @@ function parseRead(rest) {
   return ['ssh_read', { alias: rest[0], path: rest[1], ...(offset === undefined ? {} : { offset }), ...(limit === undefined ? {} : { limit }) }];
 }
 
-function parseWrite(rest) {
-  if (rest.length !== 3) throw new Error('write needs <alias> <path> <contentFile|->');
-  let content;
+function readInput(file) {
   try {
-    content = rest[2] === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(rest[2], 'utf8');
+    return fs.readFileSync(file === '-' ? 0 : file, 'utf8');
   } catch (err) {
     throw new Error(`cannot read content file: ${err.message}`);
   }
-  return ['ssh_write', { alias: rest[0], path: rest[1], content }];
+}
+
+function parseBatch(rest) {
+  if (rest.length !== 2 && !(rest.length === 3 && rest[2] === '--continue')) {
+    throw new Error('batch needs <alias> <jsonFile|-> [--continue]');
+  }
+  const input = readInput(rest[1]);
+  try {
+    return ['ssh_batch', { alias: rest[0], commands: JSON.parse(input), stopOnError: rest.length === 2 }];
+  } catch (err) {
+    if (err instanceof SyntaxError) throw new Error('batch input must be a JSON array of commands');
+    throw err;
+  }
 }
 
 function parseCli(cmd, rest) {
   if (cmd === 'list') return ['ssh_list', {}];
   if (cmd === 'snapshot-all') return ['ssh_snapshot_all', {}];
   if (cmd === 'read') return parseRead(rest);
-  if (cmd === 'write') return parseWrite(rest);
+  if (cmd === 'write') {
+    if (rest.length !== 3) throw new Error('write needs <alias> <path> <contentFile|->');
+    return ['ssh_write', { alias: rest[0], path: rest[1], content: readInput(rest[2]) }];
+  }
+  if (cmd === 'script') {
+    if (rest.length !== 2) throw new Error('script needs <alias> <file|->');
+    return ['ssh_script', { alias: rest[0], script: readInput(rest[1]) }];
+  }
+  if (cmd === 'batch') return parseBatch(rest);
   if (cmd === 'cron-list') {
     if (rest.length !== 1) throw new Error('cron-list needs <alias>');
     return ['ssh_cron_list', { alias: rest[0] }];
@@ -139,11 +157,13 @@ if (cmd === 'collect') {
       await runSessionRepl(result.id);
       process.exit(0);
     }
-    process.stdout.write(JSON.stringify(result) + '\n');
+    await new Promise((resolve, reject) => {
+      process.stdout.write(JSON.stringify(result) + '\n', (error) => error ? reject(error) : resolve());
+    });
     if (tool === 'ssh_session_open') process.exit(1);
     if (tool === 'ssh_cluster') process.exit(result.results.every((r) => r.exitCode === 0) ? 0 : 1);
     if (tool === 'ssh_tunnel' && !result.error) process.exit(0);
-    if (tool === 'ssh_exec') process.exit(typeof result.exitCode === 'number' ? result.exitCode : 1);
+    if (['ssh_exec', 'ssh_script', 'ssh_batch'].includes(tool)) process.exit(result.exitCode ?? 1);
     if (tool === 'ssh_probe' && result.error) process.exit(typeof result.exitCode === 'number' && result.exitCode !== 0 ? result.exitCode : 1);
     if (tool === 'ssh_cron_list') process.exit(result.error ? 1 : 0);
     if (tool === 'ssh_cron_add' || tool === 'ssh_cron_remove') process.exit(result.ok ? 0 : 1);

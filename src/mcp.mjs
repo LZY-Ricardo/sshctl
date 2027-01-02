@@ -46,7 +46,8 @@ export function startMcpServer() {
     try {
       request = JSON.parse(trimmed);
     } catch (err) {
-      fail(null, -32700, `parse error: ${err.message}`);
+      if (!(err instanceof SyntaxError)) throw err;
+      fail(null, -32700, 'parse error: invalid JSON');
       return;
     }
     if (request === null || typeof request !== 'object' || request.jsonrpc !== '2.0' || typeof request.method !== 'string') {

@@ -132,6 +132,8 @@ Prefix each command with `node bin/sshctl.mjs`. Square brackets mark optional ar
 ```text
 list
 exec <alias> <command>
+script <alias> <localScript|->
+batch <alias> <localJsonFile|-> [--continue]
 cluster <alias,alias,...> <command>
 session-open <alias> [pty]
 
@@ -155,15 +157,15 @@ collect --once
 mcp
 ```
 
-`write` reads UTF-8 text from a local file or from stdin when the last argument is `-`. `session-open` reads one command per line and prints one JSON reply per command until EOF or Ctrl+C.
+`write`, `script` and `batch` read UTF-8 text from a local file or stdin (`-`). For `batch`, supply a JSON array such as `["hostname","uptime"]`. Add `--continue` to run subsequent commands after a failure. `session-open` reads one command per line and prints one JSON reply per command until EOF or Ctrl+C.
 
 </details>
 
-Commands print JSON to stdout. `exec` propagates the command exit code when available. A failed host makes `cluster` or `collect --once` exit with status 1. Argument errors exit with status 2. For `read` and `write`, check the JSON fields `error` and `ok` respectively, since a remote failure can still produce exit status 0.
+Commands print JSON to stdout. `exec` and `script` propagate the command exit code when available. `batch` returns the first nonzero exit code. An unknown outcome, a failed host in `cluster` or a failed `collect --once` gives status 1. Argument errors exit with status 2. For `read` and `write`, check the JSON fields `error` and `ok` respectively, since a remote failure can still produce exit status 0.
 
 ## Tool reference
 
-sshctl exposes 22 tools over stdio. Each tool returns JSON encoded as MCP text content. A trailing `?` marks an optional parameter.
+sshctl exposes 24 tools over stdio. Each tool returns JSON encoded as MCP text content. A trailing `?` marks an optional parameter.
 
 ### Hosts and commands
 
@@ -171,18 +173,34 @@ sshctl exposes 22 tools over stdio. Each tool returns JSON encoded as MCP text c
 | --- | --- | --- |
 | `ssh_list` | `query?` | `hosts` with `alias`, `host`, `user` (if configured), and `port`. Filters by alias or hostname substring. |
 | `ssh_exec` | `alias, command, timeoutSec?, stdin?, saveOutputTo?` | Exit code, output, timing, and [execution flags](#execution-behavior). |
+| `ssh_script` | `alias, script, timeoutSec?` | Multiline Bash with `-e`. Returns the command result with combined `stdout`. |
+| `ssh_batch` | `alias, commands, stopOnError?, timeoutSec?` | 1–32 Bash commands on one host. Returns `ok`, `exitCode`, ordered `results` and timing. |
 | `ssh_cluster` | `aliases, command, timeoutSec?, concurrency?` | One entry per alias in `results`, in input order. Runs up to 4 hosts at once by default, capped at 16. |
+
+For example, pass these arguments to `ssh_script` and `ssh_batch` respectively.
+
+```json
+{ "alias": "web", "script": "set -o pipefail\nhostname\nuptime\n" }
+```
+
+```json
+{ "alias": "web", "commands": ["hostname", "uptime"], "stopOnError": false }
+```
+
+Both tools require Linux with `/bin/bash`, `/bin/cat` and `/dev/fd`. Supply nonblank, NUL-free source up to 1 MiB of UTF-8 per request. CRLF becomes LF. A quoted here-document on a separate descriptor supplies the source. Programs see EOF on stdin, so `read` and `cat` cannot consume subsequent commands. For a separate input stream use `ssh_exec` with `stdin`. Each child inherits the session directory and environment. Changes to either stay in that child. A background job holding the output pipe open delays completion until it closes or the request times out.
+
+`ssh_batch` sends one frame and runs each entry sequentially in its own Bash process. Each completed result includes zero-based `index`, `exitCode`, `exitCodeName`, `stdout` (including stderr), empty `stderr` and `truncated`. The output cap applies independently. By default, a nonzero status stops the batch and later entries have `skipped: true`. Set `stopOnError: false` to continue. The first nonzero status determines the batch exit code even if a later entry succeeds. A timeout or disconnect preserves completed results, returns available partial output and marks unconfirmed entries `outcomeUnknown: true`.
 
 ### Files
 
 | Tool | Parameters | Result |
 | --- | --- | --- |
-| `ssh_read` | `alias, path, offset?, limit?` | `content`, total line count from `wc -l`, and `truncated`. Starts at line 1 and reads up to 200 lines by default. |
-| `ssh_write` | `alias, path, content` | Writes UTF-8 text through a temporary file and rename. Returns `ok` and `bytes`. Input limit 1 MiB. |
+| `ssh_read` | `alias, path, offset?, limit?, timeoutSec?` | `content`, total line count from `wc -l`, and `truncated`. Starts at line 1 and reads up to 200 lines by default. |
+| `ssh_write` | `alias, path, content, timeoutSec?` | Writes UTF-8 text through a temporary file and rename. Returns `ok` and `bytes`. Input limit 1 MiB. |
 | `ssh_upload` | `alias, localPath, remotePath` | Copies a file to the host with SCP. Returns `ok`, `exitCode`, `stderr`, timing, and truncation flags. |
 | `ssh_download` | `alias, remotePath, localPath` | Copies a file from the host with the same SCP result fields. |
 
-Use SCP for binary files and larger transfers. `ssh_write` sends base64 text in the command line, so operating system argument limits can apply below 1 MiB.
+Reads and writes up to 64 KiB of input use a shared shell with `/dev/fd`. Relative paths resolve from its initial directory even after `cd`. Larger writes use a separate SSH process with content on stdin. File operations can also use this independent path when session setup fails. Both write paths check the byte count before renaming. Use SCP for binary files and larger transfers.
 
 ### Sessions
 
@@ -247,13 +265,15 @@ Missing metrics can appear as `null`. Check `partial` for missing core metrics, 
 
 ## Execution behavior
 
-**Session reuse.** Within one MCP process, `ssh_exec` and `ssh_cluster` automatically open or reuse a shell for each alias. Commands on the same session run in order. Separate CLI invocations have separate session state. To run several commands in a single CLI session, use `node bin/sshctl.mjs session-open web`.
+**Session reuse.** Within one MCP process, `ssh_exec`, `ssh_cluster`, `ssh_script`, `ssh_batch` and small file operations share a non-PTY `sh -s` session per alias. Concurrent calls share the initial connection and queue on that session. Separate CLI invocations have separate session state. To run several commands in a single CLI session, use `node bin/sshctl.mjs session-open web`.
+
+**Timing.** Command and file results and their audit records report `connectionReused` (an existing or concurrently opening sshctl session), `connectMs` (opening through readiness), `queueMs` (including another caller's pending open), and `totalMs` (server-side elapsed time including setup, queue and checks). `durationMs` retains execution time from dispatch to completion. For independent SSH/SCP processes it includes startup and `connectMs` is `null` because OpenSSH handles the connection internally. Measure around the MCP call to include client transport, audit and JSON overhead.
 
 **Shell state.** In the default `sh` mode, simple commands such as `cd /tmp` and `export APP_ENV=test` persist. Commands containing quotes, a newline, or other special characters can run in a child shell, so their state changes stay in that child. PTY mode runs each command in a child shell with a terminal. Sending input to an active program requires an MCP client that can issue `ssh_session_input` while `ssh_session_exec` is pending.
 
 **Output.** Check `exitCode`, `exitCodeName`, `durationMs`, `timedOut`, and `truncated` on `ssh_exec`. With `via: "session"`, `stdout` includes stderr. Supplying `stdin` (up to 1 MiB) or `saveOutputTo` (a local file path) runs a separate SSH command with distinct output streams. Returned text is capped at 204,800 characters per stream. Saved stdout is capped at 20,971,520 characters. Check `fullSaved` to see whether it fit.
 
-**Timeouts and retries.** OpenSSH uses a 10-second connection timeout. Commands default to 60 seconds. A session timeout closes that session. If a shell fails to open or closes during execution, `ssh_exec` can retry through a separate SSH command. For operations with side effects, account for the possibility that the first attempt already ran.
+**Timeouts and retries.** OpenSSH uses a 10-second connection timeout and session keepalives every 15 seconds with two missed replies allowed. After 30 seconds idle, automatic reuse checks the shell with a five-second probe. Before dispatch, a failed probe or a closed queued session allows one reconnect. If setup fails, `ssh_exec` and file operations can use independent SSH. Commands default to 60 seconds after dispatch, with one timeout for the entire batch. A timeout closes the session. After dispatch, a lost reply or timeout gives `outcomeUnknown: true` and sshctl suppresses replay. Remote work may continue. Check its effects before retrying.
 
 ## Configuration
 
@@ -291,7 +311,7 @@ The client can run commands with the permissions of your remote SSH account and 
 | `snapshots/<alias>.jsonl` | Timestamped probe results, including hostnames and container names. |
 | `tunnels.json` | Detached tunnel IDs, endpoints, process IDs, and start times. |
 
-Audit writes are best effort. A write failure emits a warning on stderr and the operation continues.
+Audit writes are best effort. A write failure emits a warning on stderr and the operation continues. Each script or batch produces one audit entry. Script bodies, batch command text, stdin, file content and output stay out of that log. Script and batch source travel through the SSH input pipe. Remote diagnostics and command output can still disclose input to the calling client.
 
 ## Troubleshooting
 
@@ -300,7 +320,7 @@ Audit writes are best effort. A write failure emits a warning on stderr and the 
 | Empty host list or `unknown alias` | Check the account running the client, the [alias rules](#ssh-aliases), and the path in `SSHCTL_CONFIG`. |
 | SSH exits with 255 | Run `ssh -o BatchMode=yes web hostname` under the same account. Check host keys, agent access, and SSH config. |
 | Client cannot start sshctl | Check that the client can find `node`, `ssh`, and `scp`. Use an absolute Node.js executable path if its PATH differs from your terminal. |
-| `ControlPath` or `Not a socket` errors | sshctl retries recognized multiplexing failures once and disables multiplexing for that process. Set `SSHCTL_NO_MUX=1` to skip the first attempt. |
+| `ControlPath` or `Not a socket` errors | sshctl omits multiplexing flags on Windows. Elsewhere a recognized SSH multiplexing error disables them for future calls. Set `SSHCTL_NO_MUX=1` to omit them from startup. |
 
 ## Contributing
 

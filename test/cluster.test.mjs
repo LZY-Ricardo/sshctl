@@ -62,7 +62,9 @@ for (const r of childOut.results) {
 const auditLines = fs.readFileSync(path.join(dir, 'auditdata', 'audit.jsonl'), 'utf8').trim().split('\n');
 assert.deepEqual(auditLines.map((line) => JSON.parse(line).alias), ['bravo', 'alpha'], 'one audit line per host, input order');
 const audit = JSON.parse(auditLines[0]);
-assert.deepEqual(Object.keys(audit), ['ts', 'tool', 'alias', 'ok', 'exitCode', 'durationMs', 'command']);
+assert.deepEqual(Object.keys(audit), ['ts', 'tool', 'alias', 'ok', 'exitCode', 'durationMs', 'connectionReused', 'connectMs', 'queueMs', 'totalMs', 'timedOut', 'truncated', 'command']);
+assert.equal(audit.connectionReused, false);
+assert.ok(audit.totalMs >= audit.durationMs);
 assert.equal(audit.tool, 'ssh_cluster');
 assert.equal(audit.ok, false);
 assert.equal(audit.exitCode, null);

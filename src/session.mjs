@@ -1,19 +1,13 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { resolveAlias } from './config.mjs';
+import { checkTimeout, MAX_STREAM_CHARS } from './runner.mjs';
 
 const DEFAULT_TIMEOUT_SEC = 60;
 const DEFAULT_OPEN_TIMEOUT_SEC = 15;
 
 // One ssh -T child per session; sessions live in this process only and die with it.
 const sessions = new Map();
-
-const isPositive = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
-
-function checkTimeout(timeoutSec, fallback) {
-  if (timeoutSec !== undefined && !isPositive(timeoutSec)) throw new Error('timeoutSec must be a positive number');
-  return timeoutSec ?? fallback;
-}
 
 function checkSessionId(id) {
   if (typeof id !== 'string' || !id) throw new Error('id must be a non-empty string');
@@ -22,19 +16,6 @@ function checkSessionId(id) {
 
 const markerFor = (nonce) => `__SSHCTL_DONE_${nonce}__`;
 
-/**
- * Pure: the stdin line for the session shell (an interactive `sh -i`, see spawnShell), and the parser below.
- *
- * Every line sent must be valid on its own: dash's interactive reader treats a newline inside an open `{ ... }`
- * group, an unclosed quote, or a `#` comment as "more input follows" and pulls the next stdin line into the
- * same command (the sentinel would never print). So the command runs at top level (its `cd`/`export` persist),
- * `2>&1` merges stderr, the group's exit code is saved, and the sentinel is printed on a line of its own.
- * Commands whose characters dash's reader could choke on (quotes, `#`, backslash, parens) are base64-wrapped
- * and piped to `sh`: that wrapper has no quotes and never breaks the session, but it is a child shell, so
- * `cd`/`export` inside such a command do not persist. Plain commands cover `cd`/`export`/pipes/redirections.
- * The next frame is only sent after the sentinel: `sh -i` reads ahead the next stdin line while a command runs
- * and hands it to that command as input. Input lines are echoed on stderr (never stdout), so not in `output`.
- */
 export function frameCommand(command, nonce) {
   const sentinel = (code) => `printf '\\n__SSHCTL_DONE_${nonce}__ %d\\n' ${code}`;
   if (!command.trim()) return sentinel(0);
@@ -62,14 +43,14 @@ function drain(streams) {
   for (const stream of streams) stream?.destroy?.();
 }
 
-function recordExit(session, exitCode) {
-  session.exitCode = exitCode;
+function recordExit(session) {
+  sessions.delete(session.id);
   session.state = 'closed';
-  session.onExit?.({ exitCode });
+  session.onExit?.();
 }
 
 // Same cap as runSsh (runner.js): a session command's output is cut to the first 200 KiB and flagged `truncated`.
-export const MAX_OUTPUT_CHARS = 200 * 1024;
+export const MAX_OUTPUT_CHARS = MAX_STREAM_CHARS;
 // Headroom so the sentinel line is still found after the cap has started dropping output.
 const SENTINEL_SLACK = 4096;
 
@@ -126,34 +107,20 @@ export function feedStdout(session, chunk) {
 }
 
 function attachPipes(session, child) {
-  child.stderr.on('data', (chunk) => {
-    session.stderrTail = appendCapped(session.stderrTail, chunk, 4096);
+  child.stderr.setEncoding('utf8').on('data', (chunk) => {
+    if (!session.ready) session.stderrTail = appendCapped(session.stderrTail, chunk, 4096);
   });
-  // The output is everything before this exec's sentinel line. The buffer is cleared at the sentinel so the
-  // bytes of a command that came back late (after its timeout) do not leak into the next exec's output.
-  child.stdout.on('data', (chunk) => feedStdout(session, chunk));
+  child.stdout.setEncoding('utf8').on('data', (chunk) => {
+    if (session.exec?.consume) session.exec.consume(chunk);
+    else if (session.exec) feedStdout(session, chunk);
+  });
+  child.stdin.on('error', () => closeById(session.id));
 }
 
-/**
- * PTY: the remote terminal echoes the frame line before any output, and `feedStdout` keeps the head from raw
- * chunks. `ptyEcho` is that line's length + 1 in the stream (its `\n` included), once its first `\n` arrived:
- * the capped result and the timeout partial drop it. Absent frames (sh) never read it.
- */
-
 function spawnShell(alias, mode) {
-  // Interactive sh (`-i`): a top-level `cd`/`export` stays in its own process and stdin is read line by line.
-  // dash prints `# ` prompts and the "can't access tty" warning on stderr, so stderr stays out of `output`.
-  // PTY mode: `ssh -tt` allocates a remote terminal for the login shell; frames come from ptyFrame.
-  const argv = mode === 'pty'
-    ? ['-tt', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', alias]
-    : ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', alias, 'sh', '-i'];
-  const child = spawn('ssh', argv, { shell: false, windowsHide: true });
-  child.stdin.on('error', () => {}); // a child that exits before reading stdin must not crash us
-  child.on('error', (err) => {
-    child.spawnError = err;
-    child.on('close', () => drain(child.stdio));
-  });
-  return child;
+  const flags = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2'];
+  const argv = mode === 'pty' ? ['-tt', ...flags, alias] : ['-T', ...flags, alias, 'sh', '-s'];
+  return spawn('ssh', argv, { shell: false, windowsHide: true });
 }
 
 const PTY_MARKER_PREFIX = '__SSHCTL_PTY_';
@@ -196,91 +163,85 @@ export function parsePtyOutput(buffer, nonce) {
   return { output: firstBreak === -1 ? '' : text.slice(firstBreak + 1, at), exitCode: Number(match[1]) };
 }
 
-/** One exec on an open session: writes the frame, waits for its sentinel line, kills the session on timeout. */
+function partialOutput(session) {
+  const partial = session.keptHead || session.buffer;
+  const echo = session.mode === 'pty' ? session.ptyEcho ?? 0 : 0;
+  const truncated = session.dropped > 0 || session.buffer.length > MAX_OUTPUT_CHARS;
+  return { output: partial.slice(echo, echo + MAX_OUTPUT_CHARS), truncated };
+}
+
+function sessionFrame(session, command) {
+  if (typeof command !== 'string') return command;
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const pty = session.mode === 'pty';
+  const frame = pty ? ptyFrame(command, nonce) : frameCommand(command, nonce) + '\n';
+  const absorb = pty ? (text) => parsePtyOutput(text, nonce) : (text) => text.endsWith('\n') && parseSessionOutput(text, nonce);
+  return { frame, absorb };
+}
+
+function writable(session) {
+  return session.state === 'open' && session.child.exitCode === null && !session.child.killed && session.child.stdin.writable;
+}
+
 function runExec(session, command, timeoutSec) {
+  if (!writable(session)) return Promise.resolve({ id: session.id, error: 'session closed', sent: false });
+  const request = sessionFrame(session, command);
+  const startedAt = Date.now();
   return new Promise((resolve) => {
-    const startedAt = Date.now();
-    const nonce = crypto.randomBytes(8).toString('hex');
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
+    const finish = (reply) => {
       clearTimeout(timer);
       session.exec = null;
-      resolve(result);
+      session.onExit = null;
+      session.lastUsed = Date.now();
+      resolve({ id: session.id, durationMs: session.lastUsed - startedAt, ...reply });
+    };
+    const interrupt = (error) => {
+      const partial = request.partial ? request.partial() : partialOutput(session);
+      finish({ ...partial, error, exitCode: null, timedOut: error === 'timeout', outcomeUnknown: true });
     };
     const timer = setTimeout(() => {
+      interrupt('timeout');
       closeById(session.id);
-      const dropped = session.dropped ?? 0;
-      const head = session.keptHead ?? '';
-      const partial = head.length === MAX_OUTPUT_CHARS ? head : String(session.buffer);
-      const echo = session.mode === 'pty' ? session.ptyEcho ?? 0 : 0;
-      const clipped = partial.slice(echo);
-      const output = clipped.length > MAX_OUTPUT_CHARS ? clipped.slice(0, MAX_OUTPUT_CHARS) : clipped;
-      session.dropped = 0;
-      session.kept = 0;
-      session.keptHead = '';
-      finish({ id: session.id, error: 'timeout', output, timedOut: true, truncated: dropped > 0 || partial.length > MAX_OUTPUT_CHARS, durationMs: Date.now() - startedAt });
     }, timeoutSec * 1000);
-    const current = {
-      absorb: (text) => session.mode === 'pty' ? parsePtyOutput(text, nonce) : parseSessionOutput(text, nonce),
-      done: ({ output, exitCode, truncated }) => finish({
-        id: session.id, output, exitCode, durationMs: Date.now() - startedAt, timedOut: false,
-        ...(truncated ? { truncated: true } : { truncated: false }),
-      }),
-    };
-    session.exec = current;
-    session.onExit = ({ exitCode }) => {
-      session.dropped = 0;
-      session.kept = 0;
-      session.keptHead = '';
-      session.ptyEcho = undefined;
-      finish({
-        id: session.id,
-        error: 'session closed',
-        exitCode,
-        output: session.buffer.replace(/\n$/, ''),
-        durationMs: Date.now() - startedAt,
-        ...(session.stderrTail.trim() ? { stderr: session.stderrTail.trim() } : {}),
-      });
-    };
-    if (session.state === 'closed') {
-      session.onExit({ exitCode: session.exitCode });
-      return;
-    }
+    const done = (reply) => finish({ timedOut: false, ...reply });
+    session.exec = request.consume ? { consume: (chunk) => request.consume(chunk, done) } : { absorb: request.absorb, done };
+    session.onExit = () => interrupt('session closed');
     session.ptyEcho = undefined;
-    session.child.stdin.write(session.mode === 'pty' ? ptyFrame(command, nonce) : `${frameCommand(command, nonce)}\n`);
+    session.child.stdin.write(request.frame);
   });
 }
 
-/** Starts `ssh -T <alias> sh -i` (or `ssh -tt <alias>` when `mode === 'pty'`), waits for the first marker, keeps the session in the Map. */
-export async function openSession({ alias, timeoutSec, mode } = {}) {
-  if (mode !== undefined && mode !== 'pty' && mode !== 'sh') throw new Error("mode must be 'sh' or 'pty'");
+export async function openSession({ alias, timeoutSec, mode = 'sh' } = {}) {
+  if (mode !== 'pty' && mode !== 'sh') throw new Error("mode must be 'sh' or 'pty'");
   resolveAlias(alias);
   const waitSec = checkTimeout(timeoutSec, DEFAULT_OPEN_TIMEOUT_SEC);
-  const shellMode = mode === 'pty' ? 'pty' : 'sh';
-  const child = spawnShell(alias, shellMode);
+  const startedAt = Date.now();
+  const child = spawnShell(alias, mode);
   const id = `s-${crypto.randomBytes(4).toString('hex')}`;
   const session = {
-    id, alias, mode: shellMode, child, state: 'open', startedAt: new Date().toISOString(), buffer: '', stderrTail: '', kept: 0, keptHead: '', dropped: 0,
-    exitCode: null, queue: Promise.resolve(), exec: null, onExit: null, childExited: false, ptyEcho: undefined,
+    id, alias, mode, child, state: 'open', startedAt: new Date().toISOString(), buffer: '', stderrTail: '', kept: 0, keptHead: '', dropped: 0,
+    queue: Promise.resolve(), ready: false,
   };
   sessions.set(id, session);
   attachPipes(session, child);
-  child.on('error', () => recordExit(session, null));
-  child.on('close', (code) => {
-    session.childExited = true;
-    recordExit(session, code);
+  child.on('error', (err) => {
+    session.spawnError = err;
+    recordExit(session);
   });
-  // Ready gate: no other exec may write to the session before the readiness probe's sentinel has been parsed.
-  const probe = runExec(session, '', waitSec);
-  session.queue = probe.then(() => {});
-  const ready = await probe;
-  if (ready.error) {
-    if (ready.error !== 'session closed' || session.exitCode === null) closeById(id);
-    return { error: ready.output?.trim() || session.stderrTail.trim() || (child.spawnError?.message ?? `ssh exited (${session.exitCode})`) };
+  child.on('close', () => recordExit(session));
+  const probe = sessionFrame(session, '');
+  if (mode === 'sh') probe.frame = 'readonly __sshctl_pwd="$PWD"; ' + probe.frame;
+  const ready = await runExec(session, probe, waitSec);
+  const connectMs = Date.now() - startedAt;
+  const timing = { connectionReused: false, connectMs, queueMs: 0, totalMs: connectMs };
+  if (ready.error || ready.exitCode !== 0 || !writable(session)) {
+    closeById(id);
+    const error = session.spawnError?.message ?? (session.stderrTail.trim() || ready.error || 'ssh failed');
+    return { error, ...timing };
   }
-  return { id, alias, state: 'open' };
+  session.ready = true;
+  session.stderrTail = '';
+  return { id, alias, state: 'open', ...timing };
 }
 
 /** Pure: id of the first open session for `alias` in `sessionList`, or undefined. */
@@ -293,43 +254,91 @@ export function shouldUseSession({ stdin, saveOutputTo }) {
   return stdin === undefined && saveOutputTo === undefined;
 }
 
-/** Id of an open session for `alias`, or undefined. PTY sessions are skipped: ssh_exec's framing needs the sh session. */
-export function sessionFor(alias) {
-  const found = [...sessions.values()].find((s) => s.alias === alias && s.state === 'open' && s.mode !== 'pty');
-  return found?.id;
+const pendingOpens = new Map();
+
+async function acquire(alias) {
+  const existing = [...sessions.values()].find((session) => session.alias === alias && session.ready && session.mode === 'sh' && writable(session));
+  if (existing) return { session: existing, connectionReused: true, connectMs: 0, queueMs: 0 };
+  const waiting = pendingOpens.get(alias);
+  const startedAt = Date.now();
+  const opening = waiting ?? openSession({ alias }).finally(() => pendingOpens.delete(alias));
+  if (!waiting) pendingOpens.set(alias, opening);
+  const opened = await opening;
+  return {
+    session: sessions.get(opened.id), error: opened.error, connectionReused: Boolean(waiting && opened.id),
+    connectMs: waiting ? 0 : opened.connectMs, queueMs: waiting ? Date.now() - startedAt : 0,
+  };
 }
 
-/** Makes a new session the alias's current one: older sessions for the alias are dropped from the Map. */
-export function claimSession(alias, id) {
-  for (const session of sessions.values()) {
-    if (session.alias === alias && session.id !== id) sessions.delete(session.id);
+function enqueue(session, task) {
+  const queuedAt = Date.now();
+  const run = () => task(Date.now() - queuedAt);
+  const reply = session.queue.then(run);
+  const release = () => undefined;
+  session.queue = reply.then(release, release);
+  return reply;
+}
+
+async function healthy(session) {
+  if (!writable(session)) return false;
+  if (session.mode === 'pty' || Date.now() - session.lastUsed < 30000) return true;
+  const probe = await runExec(session, '', 5);
+  return !probe.error && probe.exitCode === 0 && writable(session);
+}
+
+async function dispatch(session, command, limit) {
+  if (await healthy(session)) return runExec(session, command, limit);
+  closeById(session.id);
+  return { id: session.id, error: 'session closed', sent: false };
+}
+
+export async function runShared({ alias, command, timeoutSec, fallback }) {
+  const startedAt = Date.now();
+  const limit = checkTimeout(timeoutSec, DEFAULT_TIMEOUT_SEC);
+  resolveAlias(alias);
+  let connectMs = 0;
+  let queueMs = 0;
+  let error = 'session unavailable';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const acquired = await acquire(alias);
+    const { session, connectionReused } = acquired;
+    connectMs += acquired.connectMs;
+    queueMs += acquired.queueMs;
+    if (!session) {
+      error = acquired.error ?? error;
+      if (fallback) break;
+      continue;
+    }
+    const reply = await enqueue(session, (waitMs) => {
+      queueMs += waitMs;
+      return dispatch(session, command, limit);
+    });
+    if (reply.sent === false) continue;
+    return { ...toExecResult(reply), connectionReused, connectMs, queueMs, totalMs: Date.now() - startedAt };
   }
-}
-
-/** Drops a closed or dead session from the Map; its ssh child is killed elsewhere (timeout) or already gone. */
-export function dropSession(id) {
-  sessions.delete(id);
+  const direct = fallback ? await fallback() : {
+    error, stdout: '', stderr: error, exitCode: null, timedOut: false, truncated: false, durationMs: 0,
+  };
+  return { ...direct, connectionReused: false, connectMs: fallback ? null : connectMs, queueMs, totalMs: Date.now() - startedAt };
 }
 
 /** Maps a session exec result to the ssh_exec result shape; stderr is merged into stdout. */
-export function toExecResult({ output = '', exitCode, durationMs, timedOut = false, truncated = false }) {
-  return { exitCode: exitCode ?? null, stdout: output, stderr: '', durationMs: durationMs ?? 0, timedOut, truncated: Boolean(truncated), via: 'session' };
+export function toExecResult({ id, output = '', exitCode, durationMs, timedOut = false, truncated = false, error, ...details }) {
+  const failure = details.outcomeUnknown ? { error, stderr: `${error}: remote outcome unknown\n` } : {};
+  return { exitCode: exitCode ?? null, stdout: output, stderr: '', durationMs: durationMs ?? 0, timedOut, truncated: Boolean(truncated), via: 'session', ...failure, ...details };
 }
 
-/** Queued exec on an open session: one remote command at a time, in call order. */
 export function execInSession({ id, command, timeoutSec } = {}) {
   checkSessionId(id);
   if (typeof command !== 'string' || !command.trim()) throw new Error('command must be a non-empty string');
   const limitSec = checkTimeout(timeoutSec, DEFAULT_TIMEOUT_SEC);
   const session = sessions.get(id);
-  if (!session || session.state !== 'open') {
-    const lastCode = session?.exitCode;
-    return Promise.resolve({ id, error: 'session closed', ...(session ? { exitCode: lastCode } : {}) });
-  }
-  const run = () => runExec(session, command, limitSec);
-  const result = session.queue.then(run, run);
-  session.queue = result.catch(() => {});
-  return result;
+  if (!session?.ready || !writable(session)) return Promise.resolve({ id, error: 'session closed' });
+  const startedAt = Date.now();
+  return enqueue(session, async (queueMs) => {
+    const reply = await dispatch(session, command, limitSec);
+    return { ...reply, connectionReused: true, connectMs: 0, queueMs, totalMs: Date.now() - startedAt };
+  });
 }
 
 /**
@@ -341,10 +350,7 @@ export function writeToSession({ id, data } = {}) {
   checkSessionId(id);
   if (typeof data !== 'string' || !data) throw new Error('data must be a non-empty string');
   const session = sessions.get(id);
-  if (!session || session.state !== 'open') {
-    const lastCode = session?.exitCode;
-    return { id, error: 'session closed', ...(session ? { exitCode: lastCode } : {}), written: false };
-  }
+  if (!session?.ready || !writable(session)) return { id, error: 'session closed', written: false };
   if (session.mode !== 'pty') {
     return { id, error: 'only pty sessions accept input; in a sh session stdin is the command stream', written: false };
   }
@@ -354,18 +360,16 @@ export function writeToSession({ id, data } = {}) {
 
 /** `{ sessions: [{ id, alias, mode, state, startedAt }] }` in open order. */
 export function listSessions() {
-  return { sessions: [...sessions.values()].map(({ id, alias, mode, state, startedAt }) => ({ id, alias, mode, state, startedAt })) };
+  const open = [...sessions.values()].filter((session) => session.ready && writable(session));
+  return { sessions: open.map(({ id, alias, mode, state, startedAt }) => ({ id, alias, mode, state, startedAt })) };
 }
 
 function closeById(id) {
   const session = sessions.get(id);
   if (!session) return false;
-  sessions.delete(id);
-  if (session.state === 'open') {
-    session.state = 'closed';
-    session.child.kill();
-    if (!session.childExited) drain(session.child.stdio);
-  }
+  recordExit(session);
+  session.child.kill();
+  drain(session.child.stdio);
   return true;
 }
 

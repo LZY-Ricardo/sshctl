@@ -1,15 +1,17 @@
 import { listAudit, withAudit } from './audit.mjs';
 import { cluster } from './cluster.mjs';
+import { MAX_COMMANDS, runBatch, runScript } from './commands.mjs';
 import { loadHosts, resolveAlias } from './config.mjs';
 import { cronAdd, cronList, cronRemove } from './cron.mjs';
 import { readRemote, writeRemote } from './files.mjs';
 import { probe } from './probe.mjs';
 import { exitCodeName, localSpec, remoteSpec, runScp, runSsh } from './runner.mjs';
 import { latestSnapshots, listSnapshots, saveSnapshot } from './snapshot.mjs';
-import { claimSession, closeSession, dropSession, execInSession, listSessions, openSession, sessionFor, shouldUseSession, toExecResult, writeToSession } from './session.mjs';
+import { closeSession, execInSession, listSessions, openSession, runShared, shouldUseSession, writeToSession } from './session.mjs';
 import { closeTunnel, listTunnels, startTunnel } from './tunnel.mjs';
 
 const aliasSchema = { type: 'string', description: 'Alias from ~/.ssh/config' };
+const timeoutSchema = { type: 'number', exclusiveMinimum: 0, description: 'Execution timeout in seconds (default 60, one budget per batch after dispatch)' };
 
 export const toolDefinitions = [
   {
@@ -23,7 +25,7 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_exec',
-    description: 'Run a command on a host via system ssh (BatchMode, 10s connect timeout). Reuses an open ssh session for the alias when one exists (auto-opens on first use; ~150ms per call after that) and adds `via:\'session\'`. `stdin`/`saveOutputTo` always use a fresh connection.',
+    description: 'Run a command on a host via system ssh (BatchMode, 10s connect timeout). Reuses an open ssh session for the alias when one exists (auto-opens on first use) and adds `via:\'session\'`. `stdin`/`saveOutputTo` always use a fresh connection.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -38,6 +40,35 @@ export const toolDefinitions = [
     },
   },
   {
+    name: 'ssh_script',
+    description: 'Run multiline Bash with -e in a child of the shared session. stdin is empty. Returns stdout including stderr, exitCode, truncation, timeout and timing. Script text is excluded from audit.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        alias: aliasSchema,
+        script: { type: 'string', minLength: 1, description: 'Bash source, up to 1 MiB UTF-8' },
+        timeoutSec: timeoutSchema,
+      },
+      required: ['alias', 'script'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ssh_batch',
+    description: 'Send commands together (1 MiB total), each in a separate Bash child. Ordered results include index, exitCode and combined stdout or skipped/outcomeUnknown. Command text is excluded from audit.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        alias: aliasSchema,
+        commands: { type: 'array', minItems: 1, maxItems: MAX_COMMANDS, items: { type: 'string', minLength: 1 } },
+        stopOnError: { type: 'boolean', default: true, description: 'Stop after the first nonzero exit' },
+        timeoutSec: timeoutSchema,
+      },
+      required: ['alias', 'commands'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'ssh_read',
     description: 'Read numbered lines [offset, offset+limit-1] of a remote file (default offset 1, limit 200) in one ssh call. Returns { alias, path, content, lines (total), truncated } or { alias, path, error }.',
     inputSchema: {
@@ -47,6 +78,7 @@ export const toolDefinitions = [
         path: { type: 'string', description: 'Remote file path (absolute or relative)' },
         offset: { type: 'number', description: 'First line, 1-based (default 1)' },
         limit: { type: 'number', description: 'How many lines (default 200)' },
+        timeoutSec: timeoutSchema,
       },
       required: ['alias', 'path'],
       additionalProperties: false,
@@ -54,13 +86,14 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_write',
-    description: 'Write a remote file atomically (base64 to <path>.sshctl.tmp.$$ then mv). Content max 1 MiB. Returns { alias, path, ok, bytes }.',
+    description: 'Write up to 1 MiB atomically using a temporary file and rename. Reuses a shell up to 64 KiB. Returns alias, path, ok, bytes and timing.',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
         path: { type: 'string', description: 'Remote file path (absolute or relative)' },
         content: { type: 'string', description: 'Full file content (max 1 MiB)' },
+        timeoutSec: timeoutSchema,
       },
       required: ['alias', 'path', 'content'],
       additionalProperties: false,
@@ -198,7 +231,7 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_audit',
-    description: 'Recent command audit entries (ssh_exec, ssh_session_exec, ssh_cluster per host, ssh_upload, ssh_download, ssh_read, ssh_write, ssh_cron_list, ssh_cron_add, ssh_cron_remove), oldest to newest (default 50, max 500).',
+    description: 'Recent command audit entries (ssh_exec, ssh_script, ssh_batch, ssh_session_exec, ssh_cluster per host, ssh_upload, ssh_download, ssh_read, ssh_write, ssh_cron_list, ssh_cron_add, ssh_cron_remove), oldest to newest (default 50, max 500).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -210,13 +243,13 @@ export const toolDefinitions = [
   },
   {
     name: 'ssh_session_open',
-    description: 'Open a persistent shell session: one long-lived `ssh -T <alias> sh -i` child; cd and env vars persist across ssh_session_exec calls. Lives as long as the MCP server. No PTY by default: interactive/fullscreen programs do not work. `mode: \'pty\'` opens `ssh -tt <alias>` with a remote terminal instead (vim, top, sudo prompts; commands run through a child shell so cd/export do not persist; one command at a time).',
+    description: 'Open a persistent shell session: one long-lived `ssh -T <alias> sh -s` child; cd and env vars persist across ssh_session_exec calls. Lives as long as the MCP server. No PTY by default: interactive/fullscreen programs do not work. `mode: \'pty\'` opens `ssh -tt <alias>` with a remote terminal instead (vim, top, sudo prompts; commands run through a child shell so cd/export do not persist; one command at a time).',
     inputSchema: {
       type: 'object',
       properties: {
         alias: aliasSchema,
         timeoutSec: { type: 'number', description: 'How long to wait for the shell to answer (default 15)' },
-        mode: { type: 'string', enum: ['sh', 'pty'], description: 'sh (default): sh -i without PTY. pty: ssh -tt with a remote terminal' },
+        mode: { type: 'string', enum: ['sh', 'pty'], description: 'sh (default): sh -s without PTY. pty: ssh -tt with a remote terminal' },
       },
       required: ['alias'],
       additionalProperties: false,
@@ -274,49 +307,15 @@ export function listHosts({ query } = {}) {
   return { hosts };
 }
 
-// One in-flight auto-open per alias, so parallel execs share a single ssh connect.
-const pendingOpens = new Map();
-
-function openForAlias(alias) {
-  let pending = pendingOpens.get(alias);
-  if (!pending) {
-    pending = openSession({ alias })
-      .then((opened) => {
-        if (opened.error) return { error: opened.error };
-        claimSession(alias, opened.id);
-        return { id: opened.id };
-      })
-      .finally(() => pendingOpens.delete(alias));
-    pendingOpens.set(alias, pending);
-  }
-  return pending;
-}
-
-/** ssh_exec through a session; undefined means the caller should use runSsh. */
-async function execViaSession({ alias, command, timeoutSec, stdin, saveOutputTo }) {
-  if (!shouldUseSession({ stdin, saveOutputTo })) return undefined;
-  const existing = sessionFor(alias);
-  const opened = existing ? { id: existing } : await openForAlias(alias);
-  if (opened.error) return undefined;
-  const result = await execInSession({ id: opened.id, command, timeoutSec });
-  if (!result.error) return toExecResult(result);
-  // The timeout path already killed and dropped the session; a 'session closed' one is dropped here.
-  dropSession(opened.id);
-  if (result.error === 'timeout') {
-    return { ...toExecResult(result), stderr: 'timeout: command killed; the ssh session was closed\n' };
-  }
-  return undefined;
-}
-
 async function execOnHostAudited(tool, { alias, command, timeoutSec, stdin, saveOutputTo }) {
-  const options = { ...(stdin === undefined ? {} : { stdin }), ...(saveOutputTo === undefined ? {} : { saveOutputTo }) };
-  const result = await withAudit({ tool, alias, extra: { command } }, async () => {
-    const viaSession = await execViaSession({ alias, command, timeoutSec, stdin, saveOutputTo });
-    return viaSession ?? runSsh(alias, command, timeoutSec, options);
+  const fallback = () => runSsh(alias, command, timeoutSec, { stdin, saveOutputTo });
+  const reply = await withAudit({ tool, alias, extra: { command } }, () => {
+    if (typeof command !== 'string' || !command.trim()) throw new Error('command must be a non-empty string');
+    if (!shouldUseSession({ stdin, saveOutputTo })) return fallback();
+    return runShared({ alias, command, timeoutSec, fallback });
   });
-  const named = { ...result, exitCodeName: exitCodeName(result.exitCode, result.timedOut) };
-  if (saveOutputTo !== undefined) named.outputFile = saveOutputTo;
-  return named;
+  const name = exitCodeName(reply.exitCode, reply.timedOut, reply.outcomeUnknown);
+  return { ...reply, exitCodeName: name, ...(saveOutputTo === undefined ? {} : { outputFile: saveOutputTo }) };
 }
 
 /** ssh_exec and (per host) ssh_cluster; one audit line per run. */
@@ -325,8 +324,8 @@ export function execOnHost(args) {
 }
 
 async function copy(from, to) {
-  const { exitCode, stderr, durationMs, timedOut, truncated } = await runScp([from, to]);
-  return { ok: exitCode === 0, exitCode, stderr, durationMs, timedOut, truncated };
+  const { stdout, ...reply } = await runScp([from, to]);
+  return { ok: reply.exitCode === 0 && !reply.timedOut, ...reply };
 }
 
 export function upload({ alias, localPath, remotePath }) {
@@ -358,18 +357,26 @@ async function execSessionAudited(args) {
   return withAudit({ tool: 'ssh_session_exec', alias, extra: { command: args.command }, ok: (r) => r.exitCode === 0 && !r.timedOut }, () => execInSession(args));
 }
 
-// The write result has no exitCode, so ok comes from writeRemote's own ok flag.
-const sshWrite = ({ alias, path, content }) => withAudit({ tool: 'ssh_write', alias, extra: { path }, ok: (written) => written.ok }, () => writeRemote({ alias, path, content }))
-  .then(({ exitCode, durationMs, error, ...details }) => details);
-
 const cronAuditExtra = ({ schedule, command, line }) => {
   const text = typeof schedule === 'string' || typeof command === 'string' ? `${schedule} ${command}` : line;
   return typeof text === 'string' ? { command: text } : {};
 };
 
+function auditedCommands(tool, args, run) {
+  return withAudit({ tool, alias: args.alias }, () => {
+    const { properties } = toolDefinitions.find((definition) => definition.name === tool).inputSchema;
+    if (Object.keys(args).some((key) => !Object.hasOwn(properties, key))) {
+      throw new Error(`unsupported argument for ${tool}`);
+    }
+    return run(args);
+  });
+}
+
 const handlers = {
   ssh_list: listHosts,
   ssh_exec: execOnHost,
+  ssh_script: (args) => auditedCommands('ssh_script', args, runScript),
+  ssh_batch: (args) => auditedCommands('ssh_batch', args, runBatch),
   ssh_upload: upload,
   ssh_download: download,
   ssh_probe: probeAndSave,
@@ -381,7 +388,7 @@ const handlers = {
   ssh_snapshot_all: latestSnapshots,
   ssh_audit: listAudit,
   ssh_read: (args) => withAudit({ tool: 'ssh_read', alias: args.alias, extra: { path: args.path } }, () => readRemote(args)),
-  ssh_write: sshWrite,
+  ssh_write: (args) => withAudit({ tool: 'ssh_write', alias: args.alias, extra: { path: args.path } }, () => writeRemote(args)),
   ssh_cron_list: (args) => withAudit({ tool: 'ssh_cron_list', alias: args.alias }, () => cronList(args)),
   ssh_cron_add: (args) => withAudit({ tool: 'ssh_cron_add', alias: args.alias, extra: cronAuditExtra(args) }, () => cronAdd(args)),
   ssh_cron_remove: (args) => withAudit({ tool: 'ssh_cron_remove', alias: args.alias, extra: cronAuditExtra(args) }, () => cronRemove(args)),

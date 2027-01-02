@@ -112,7 +112,7 @@ const { callTool, toolDefinitions } = await import('../src/tools.mjs');
 
 // ssh_exec description mentions the session reuse
 assert.match(toolDefinitions.find((t) => t.name === 'ssh_exec').description, /Reuses an open ssh session.*via:'session'/);
-assert.equal(toolDefinitions.length, 22);
+assert.equal(toolDefinitions.length, 24);
 
 for (const name of ['ssh_session_open', 'ssh_session_exec', 'ssh_session_list', 'ssh_session_close', 'ssh_session_input']) {
   assert.ok(toolDefinitions.some((t) => t.name === name), `${name} is defined`);

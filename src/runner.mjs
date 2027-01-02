@@ -10,8 +10,15 @@ export const MAX_STREAM_CHARS = 200 * 1024;
 export const MAX_STDIN_BYTES = 1024 * 1024;
 export const MAX_SAVED_OUTPUT_BYTES = 20 * 1024 * 1024;
 
-// null = not probed yet, true = ControlPath worked, false = this Windows OpenSSH build rejects it.
-let muxSupported = null;
+let muxSupported = process.platform !== 'win32';
+
+export function checkTimeout(timeoutSec, fallback) {
+  if (timeoutSec === undefined) return fallback;
+  if (!Number.isFinite(timeoutSec) || timeoutSec <= 0 || timeoutSec * 1000 > 2147483647) {
+    throw new Error('timeoutSec must be a positive number up to 2147483.647');
+  }
+  return timeoutSec;
+}
 
 /** Pure: ssh argv options for a session. ControlMaster is dropped when SSHCTL_NO_MUX=1 (or mux unsupported). */
 export function sshOptions(env = process.env) {
@@ -22,8 +29,9 @@ export function sshOptions(env = process.env) {
 }
 
 /** Pure: names the exit of a child process; timedOut wins, null exitCode means spawn failed. */
-export function exitCodeName(exitCode, timedOut) {
+export function exitCodeName(exitCode, timedOut, outcomeUnknown) {
   if (timedOut) return 'timeout';
+  if (outcomeUnknown && exitCode === null) return 'outcome unknown';
   if (exitCode === null || exitCode === undefined) return 'spawn failed';
   return { 0: 'ok', 1: 'error', 2: 'misuse', 126: 'not executable', 127: 'command not found', 130: 'interrupted', 255: 'ssh error' }[exitCode] ?? `exit ${exitCode}`;
 }
@@ -52,7 +60,7 @@ function checkChildOptions({ stdin, saveOutputTo }) {
 
 /** Spawns ssh/scp without a shell. Non-zero exit resolves normally; spawn failure resolves with exitCode null. */
 function runChild(cmd, argv, timeoutSec, options = {}) {
-  if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) throw new Error('timeoutSec must be a positive number');
+  checkTimeout(timeoutSec);
   const { stdin, saveOutputTo } = options;
   checkChildOptions(options);
   const startedAt = Date.now();
@@ -72,7 +80,7 @@ function runChild(cmd, argv, timeoutSec, options = {}) {
     };
     const out = { value: '' };
     const err = { value: '' };
-    const finish = (exitCode, error) => {
+    const finish = (exitCode, error, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -84,12 +92,13 @@ function runChild(cmd, argv, timeoutSec, options = {}) {
         durationMs: Date.now() - startedAt,
         timedOut,
         truncated,
+        ...(signal ? { outcomeUnknown: true } : {}),
         ...(full === null ? {} : { fullSaved: !fullCapped }),
       });
     };
     child.on('error', (problem) => finish(null, problem));
-    child.on('close', (code) => finish(code));
-    child.stdout.on('data', (chunk) => {
+    child.on('close', (code, signal) => finish(code, undefined, signal));
+    child.stdout.setEncoding('utf8').on('data', (chunk) => {
       collect(out, chunk);
       if (full !== null && !fullCapped) {
         full += chunk;
@@ -99,7 +108,7 @@ function runChild(cmd, argv, timeoutSec, options = {}) {
         }
       }
     });
-    child.stderr.on('data', (chunk) => collect(err, chunk));
+    child.stderr.setEncoding('utf8').on('data', (chunk) => collect(err, chunk));
     if (stdin !== undefined) {
       child.stdin.on('error', () => {}); // a child that exits before reading stdin must not crash us
       child.stdin.end(stdin);
@@ -111,30 +120,22 @@ function runChild(cmd, argv, timeoutSec, options = {}) {
   });
 }
 
-function childArgv(useMux, argv) {
-  return [...(useMux ? sshOptions() : BASE_SSH_OPTIONS), ...argv];
-}
-
-function rejectedMux(useMux, result) {
-  return Boolean(useMux) && (result.exitCode !== 0 || result.timedOut) && isMuxUnsupported(result.stderr);
+async function transfer(program, args, timeoutSec, options) {
+  const flags = muxSupported ? sshOptions() : BASE_SSH_OPTIONS;
+  const reply = await runChild(program, [...flags, ...args], timeoutSec, options);
+  if (reply.exitCode === 255 && isMuxUnsupported(reply.stderr)) muxSupported = false;
+  if (reply.timedOut || reply.exitCode === 255) reply.outcomeUnknown = true;
+  return { ...reply, connectionReused: false, connectMs: null, queueMs: 0, totalMs: reply.durationMs };
 }
 
 /**
  * Runs one ssh command. stdin `{ stdin }` and `{ saveOutputTo }` (write full stdout there up to 20 MiB)
- * are optional. When this ssh build rejects ControlMaster, retries once without the mux options and
- * remembers that for the process.
+ * are optional.
  */
 export async function runSsh(alias, command, timeoutSec = DEFAULT_TIMEOUT_SEC, options = {}) {
   resolveAlias(alias);
   if (typeof command !== 'string' || !command.trim()) throw new Error('command must be a non-empty string');
-  const useMux = muxSupported !== false;
-  const result = await runChild('ssh', childArgv(useMux, [alias, command]), timeoutSec, options);
-  if (!rejectedMux(useMux, result)) {
-    if (useMux && result.exitCode === 0) muxSupported = true;
-    return result;
-  }
-  muxSupported = false;
-  return runChild('ssh', childArgv(false, [alias, command]), timeoutSec, options);
+  return transfer('ssh', [alias, command], timeoutSec, options);
 }
 
 /** `args` is exactly the two scp path operands; remote ones look like `<alias>:<remotePath>`. */
@@ -144,14 +145,7 @@ export async function runScp(args) {
     if (typeof arg !== 'string' || !arg) throw new Error('path arguments must be non-empty strings');
     if (arg.startsWith('-')) throw new Error('path arguments must not start with "-"');
   }
-  const useMux = muxSupported !== false;
-  const result = await runChild('scp', childArgv(useMux, ['--', ...args]), DEFAULT_TIMEOUT_SEC);
-  if (!rejectedMux(useMux, result)) {
-    if (useMux && result.exitCode === 0) muxSupported = true;
-    return result;
-  }
-  muxSupported = false;
-  return runChild('scp', childArgv(false, ['--', ...args]), DEFAULT_TIMEOUT_SEC);
+  return transfer('scp', ['--', ...args], DEFAULT_TIMEOUT_SEC);
 }
 
 export function remoteSpec(alias, remotePath) {
